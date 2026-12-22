@@ -59,6 +59,7 @@ REVISION_SCHEMA = "t2f-revision/1"
 _REF_RE = re.compile(r"^r[1-9][0-9]*$")
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
 _SAFE_REF_RE = re.compile(r"^(?:r|tx|d)[1-9][0-9]{0,5}$")
+_V2_SAFE_REF_RE = re.compile(r"^(?:r|tx|d|e|ev)[1-9][0-9]{0,5}$")
 _SAFE_FIELD_RE = re.compile(r"^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*){0,3}$")
 _FILTER_DATE_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 _MAX_SAFE_REF_LEN = 8
@@ -152,6 +153,34 @@ _HINTS: dict[str, str] = {
     "import_count_mismatch": "return exactly one transaction per import decision",
     "render_contract": "fix the Firefly projection output shape",
     "revision_mismatch": "use the revision id returned by validate for the same inputs",
+    "invalid_header": "use the exact t2f-decisions/2 shard header keys and types",
+    "unsupported_decisions_schema": "use schema t2f-decisions/2 with --v2",
+    "ledger_digest_mismatch": "bind the shard header to the current ledger digest",
+    "batch_id_mismatch": "bind the shard header to the current batch id",
+    "decision_header_mismatch": "use the same header values in every v2 shard",
+    "rules_digest_mismatch": "bind --rules content to the rules_digest in the header",
+    "plan_contract": "fix the v2 planning output shape",
+    "fact_unconfirmed": "confirm the missing factual basis before exporting",
+    "account_unmapped": "map the account in the ledger snapshot before exporting",
+    "unsupported_expression": "use an exportable representation or keep it deferred",
+    "readback_frozen": "resolve the frozen readback before retrying export",
+    "deferred_event": "resolve or defer this event explicitly with --partial",
+    "history_invalid": "use a valid history mode, timestamp, receipt or readback",
+    "history_readback_invalid": "provide a strict t2f-readback/1 JSON object",
+    "history_uninitialized": "initialize the history store with history-init",
+    "history_already_initialized": "use the existing history store or a new path",
+    "history_tampered": "restore the immutable history store from a trusted copy",
+    "history_digest_mismatch": "use the current history digest for this operation",
+    "history_baseline_mismatch": "bind expect-history to the current history head",
+    "history_replay_conflict": "reuse the original batch, revision and content on replay",
+    "history_item_invalid": "fix the planned history issue item shape",
+    "history_identity_invalid": "derive external ids from the ledger namespace and anchor",
+    "history_identity_conflict": "resolve conflicting identity or anchor reuse",
+    "history_record_overlap": "do not issue overlapping record sets twice",
+    "history_item_active": "record the existing transaction status instead of reissuing",
+    "history_item_frozen": "resolve the readback freeze before exporting again",
+    "history_retry_not_confirmed": "obtain a readback before retrying an issued item",
+    "history_unknown_external_id": "reference an external id recorded in history",
     "internal_error": "report an unexpected internal failure without sensitive data",
 }
 _GENERIC_HINT = "fix the reported issue and rerun"
@@ -224,12 +253,13 @@ def _envelope(
     }
 
 
-def _safe_ref(value: Any) -> str:
+def _safe_ref(value: Any, *, v2: bool = False) -> str:
     """Allow only short program-generated refs (rN, txN, dN), never external IDs."""
+    pattern = _V2_SAFE_REF_RE if v2 else _SAFE_REF_RE
     if (
         isinstance(value, str)
         and len(value) <= _MAX_SAFE_REF_LEN
-        and _SAFE_REF_RE.match(value) is not None
+        and pattern.match(value) is not None
     ):
         return value
     return ""
@@ -246,14 +276,14 @@ def _safe_field(value: Any) -> str:
     return ""
 
 
-def _problem_diagnostics(problem: Problem) -> list[dict[str, Any]]:
+def _problem_diagnostics(problem: Problem, *, v2: bool = False) -> list[dict[str, Any]]:
     # Problem.ref/field may originate in collaboration modules and can carry a
     # user-supplied decision id or similar text.  Never echo it: keep only short
     # program refs and fixed field names; safe shard/line ordinals still follow.
     return [
         _diagnostic(
             problem.code,
-            ref=_safe_ref(problem.ref),
+            ref=_safe_ref(problem.ref, v2=v2),
             field=_safe_field(problem.field),
             shard=int(getattr(problem, "shard", 0)),
             line=int(getattr(problem, "line", 0)),
@@ -331,6 +361,12 @@ def _build_parser() -> _ArgParser:
     validate.add_argument("--decisions", required=True)
     validate.add_argument("--ledger", required=True)
     validate.add_argument("--draft", action="store_true")
+    validate.add_argument("--v2", action="store_true", default=argparse.SUPPRESS)
+    validate.add_argument("--partial", action="store_true", default=argparse.SUPPRESS)
+    validate.add_argument("--rules", default=argparse.SUPPRESS)
+    validate.add_argument("--history", default=argparse.SUPPRESS)
+    validate.add_argument("--expect-history", default=argparse.SUPPRESS)
+    validate.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
     _add_json_flag(validate)
 
     export = sub.add_parser("export", help="re-validate and publish official import files")
@@ -340,17 +376,57 @@ def _build_parser() -> _ArgParser:
     export.add_argument("--decisions", required=True)
     export.add_argument("--ledger", required=True)
     export.add_argument("--expect-revision", required=True)
+    export.add_argument("--v2", action="store_true", default=argparse.SUPPRESS)
+    export.add_argument("--partial", action="store_true", default=argparse.SUPPRESS)
+    export.add_argument("--rules", default=argparse.SUPPRESS)
+    export.add_argument("--history", default=argparse.SUPPRESS)
+    export.add_argument("--expect-history", default=argparse.SUPPRESS)
+    export.add_argument("--recorded-at", default=argparse.SUPPRESS)
     _add_json_flag(export)
 
     ledger_digest = sub.add_parser("ledger-digest", help="print the strict ledger snapshot digest")
     ledger_digest.add_argument("--ledger", required=True)
+    ledger_digest.add_argument("--v2", action="store_true", default=argparse.SUPPRESS)
     _add_json_flag(ledger_digest)
+
+    history_init = sub.add_parser("history-init", help="initialize an immutable v2 history store")
+    history_init.add_argument("--history", required=True)
+    history_init.add_argument("--ledger", required=True)
+    history_init.add_argument("--mode", required=True)
+    history_init.add_argument("--recorded-at", required=True)
+    history_init.add_argument("--legacy-receipts", default=argparse.SUPPRESS)
+    _add_json_flag(history_init)
+
+    history_status = sub.add_parser("history-status", help="read v2 history state without writing")
+    history_status.add_argument("--history", required=True)
+    history_status.add_argument("--ledger", required=True)
+    history_status.add_argument("--expect-history", default=argparse.SUPPRESS)
+    _add_json_flag(history_status)
+
+    history_readback = sub.add_parser(
+        "history-readback", help="record a verified v2 import readback"
+    )
+    history_readback.add_argument("--history", required=True)
+    history_readback.add_argument("--ledger", required=True)
+    history_readback.add_argument("--readback", required=True)
+    history_readback.add_argument("--expect-history", required=True)
+    history_readback.add_argument("--recorded-at", default=argparse.SUPPRESS)
+    _add_json_flag(history_readback)
 
     return parser
 
 
 def _detect_command(argv: list[str]) -> str:
-    known = {"convert", "view", "validate", "export", "ledger-digest"}
+    known = {
+        "convert",
+        "view",
+        "validate",
+        "export",
+        "ledger-digest",
+        "history-init",
+        "history-status",
+        "history-readback",
+    }
     for token in argv:
         if token in known:
             return token
@@ -1161,7 +1237,25 @@ def _publish_export(batch_dir: str, revision_id: str, export_files: dict[str, by
     return not storage.publish_directory(target, export_files)
 
 
+def _reject_v1_v2_options(args: argparse.Namespace) -> None:
+    for name in (
+        "partial",
+        "rules",
+        "history",
+        "expect_history",
+        "dry_run",
+        "recorded_at",
+    ):
+        if hasattr(args, name):
+            raise Problem("invalid_arguments", 2, field=name)
+
+
 def _cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "v2", False):
+        from . import v2_cli
+
+        return v2_cli.cmd_validate(args)
+    _reject_v1_v2_options(args)
     result = _evaluate(args, draft=bool(args.draft), command="validate")
     if isinstance(result, dict):
         return result
@@ -1184,6 +1278,11 @@ def _cmd_validate(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_export(args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "v2", False):
+        from . import v2_cli
+
+        return v2_cli.cmd_export(args)
+    _reject_v1_v2_options(args)
     result = _evaluate(args, draft=False, command="export")
     if isinstance(result, dict):
         return result
@@ -1222,6 +1321,10 @@ def _cmd_export(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def _cmd_ledger_digest(args: argparse.Namespace) -> dict[str, Any]:
+    if getattr(args, "v2", False):
+        from . import v2_cli
+
+        return v2_cli.cmd_ledger_digest_v2(args)
     _ledger, ledger_digest = _read_ledger(args.ledger)
     return _envelope(
         "ledger-digest",
@@ -1231,6 +1334,24 @@ def _cmd_ledger_digest(args: argparse.Namespace) -> dict[str, Any]:
         artifacts=[],
         data={"ledger_digest": ledger_digest},
     )
+
+
+def _cmd_history_init(args: argparse.Namespace) -> dict[str, Any]:
+    from . import v2_cli
+
+    return v2_cli.cmd_history_init(args)
+
+
+def _cmd_history_status(args: argparse.Namespace) -> dict[str, Any]:
+    from . import v2_cli
+
+    return v2_cli.cmd_history_status(args)
+
+
+def _cmd_history_readback(args: argparse.Namespace) -> dict[str, Any]:
+    from . import v2_cli
+
+    return v2_cli.cmd_history_readback(args)
 
 
 # ---------------------------------------------------------------------------
@@ -1244,23 +1365,32 @@ _HANDLERS = {
     "validate": _cmd_validate,
     "export": _cmd_export,
     "ledger-digest": _cmd_ledger_digest,
+    "history-init": _cmd_history_init,
+    "history-status": _cmd_history_status,
+    "history-readback": _cmd_history_readback,
 }
 
 
 def main(argv: list[str] | None = None) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     command = _detect_command(arguments)
+    v2_mode = False
     try:
         parser = _build_parser()
         args = parser.parse_args(arguments)
         command = str(args.command)
+        v2_mode = bool(getattr(args, "v2", False)) or command in {
+            "history-init",
+            "history-status",
+            "history-readback",
+        }
         envelope = _HANDLERS[command](args)
     except Problem as problem:
         envelope = _envelope(
             command,
             "error",
             problem.exit_code,
-            diagnostics=_problem_diagnostics(problem),
+            diagnostics=_problem_diagnostics(problem, v2=v2_mode),
         )
     except Exception:  # never leak raw exceptions or tracebacks
         envelope = _envelope(

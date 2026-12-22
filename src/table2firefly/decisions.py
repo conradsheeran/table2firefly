@@ -281,6 +281,7 @@ class _Context:
     ledger_namespace: str
     ledger_timezone: str
     money_cache: dict[str, _RecordMoney] = field(default_factory=dict)
+    strict_same_event_dates: bool = False
 
     def money(self, rec: _Record) -> _RecordMoney:
         cached = self.money_cache.get(rec.ref)
@@ -956,6 +957,18 @@ def _record_day(rec: _Record) -> date | None:
         raise Problem("time_invalid", 6, ref=rec.ref, field="occurred_at") from None
 
 
+def _check_same_event_date(primary: _Record, member: _Record) -> None:
+    """Strict /2 policy: same-event members must share the primary's local day."""
+    primary_day = _record_day(primary)
+    if primary_day is None:
+        raise Problem("same_event_date_unproven", 6, ref=primary.ref, field="occurred_at")
+    member_day = _record_day(member)
+    if member_day is None:
+        raise Problem("same_event_date_unproven", 6, ref=member.ref, field="occurred_at")
+    if primary_day != member_day:
+        raise Problem("same_event_date_conflict", 5, ref=member.ref, field="occurred_at")
+
+
 def _check_corroborating_member(
     rec: _Record,
     money: _RecordMoney,
@@ -975,15 +988,21 @@ def _check_corroborating_member(
         raise Problem("same_event_amount_unproven", 6, ref=rec.ref, field="amount")
     side_map = dict(sides)
     matched = False
+    undeclared = False
     for currency in money.currencies():
         pair = money.canonical_for(currency)
         assert pair is not None
-        if currency in side_map:
-            if pair.value != side_map[currency]:
-                raise Problem("same_event_amount_conflict", 5, ref=rec.ref, field="amount")
-            matched = True
+        expected = side_map.get(currency)
+        if expected is None:
+            undeclared = True
+            continue
+        if pair.value != expected:
+            raise Problem("same_event_amount_conflict", 5, ref=rec.ref, field="amount")
+        matched = True
     if not matched:
         raise Problem("same_event_amount_unproven", 6, ref=rec.ref, field="amount")
+    if undeclared:
+        raise Problem("same_event_currency_undeclared", 6, ref=rec.ref, field="amount")
 
 
 def _check_context_member(rec: _Record, money: _RecordMoney, direction: str) -> None:
@@ -1165,6 +1184,8 @@ def _validate_import(d: _Decision, tx: _TxSpec, ctx: _Context) -> _ImportResult:
                 expected_direction=primary_direction,
                 sides=sides,
             )
+            if ctx.strict_same_event_dates:
+                _check_same_event_date(primary, rec)
 
     assert d.anchor is not None
     anchor_rec = ctx.by_ref[d.anchor]
@@ -1225,6 +1246,11 @@ def _validate_existing(d: _Decision, check: _Check, ctx: _Context) -> _ExistingR
         raise Problem("existing_amount_unproven", 6, ref=primary.ref, field="currency_code")
     if pair.value != check.amount_value:
         raise Problem("existing_amount_mismatch", 5, ref=primary.ref, field="amount")
+    for currency in primary_money.currencies():
+        if currency != check.currency_code:
+            raise Problem(
+                "existing_currency_unexplained", 6, ref=primary.ref, field="currency_code"
+            )
 
     for ref, role in d.members.items():
         if ref == d.primary_ref:
@@ -1244,6 +1270,8 @@ def _validate_existing(d: _Decision, check: _Check, ctx: _Context) -> _ExistingR
                 expected_direction=check.direction,
                 sides=((check.currency_code, check.amount_value),),
             )
+            if ctx.strict_same_event_dates:
+                _check_same_event_date(primary, rec)
 
     assert d.existing_group_id is not None
     assert check.journal_id is not None
@@ -1305,8 +1333,17 @@ def _validate_exclude(d: _Decision, ctx: _Context, results: dict[str, _Result]) 
         if not matched:
             raise Problem("duplicate_not_proven", 5, ref=rec.ref, field="duplicate_of")
         target_day = _record_day(target_result.primary_record)
+        if target_day is None:
+            raise Problem(
+                "duplicate_time_unproven",
+                5,
+                ref=target_result.primary_record.ref,
+                field="occurred_at",
+            )
         rec_day = _record_day(rec)
-        if target_day is not None and rec_day is not None and target_day != rec_day:
+        if rec_day is None:
+            raise Problem("duplicate_time_unproven", 5, ref=rec.ref, field="occurred_at")
+        if target_day != rec_day:
             raise Problem("duplicate_time_conflict", 5, ref=rec.ref, field="occurred_at")
     assert target_id is not None
     return _ExcludeResult(links=(("duplicate_of", target_id),))
@@ -1391,6 +1428,31 @@ def resolve(
     ledger: dict[str, Any],
 ) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
     """Resolve decisions against evidence, returning (resolved rows, transactions)."""
+    return _resolve(records, decisions, ledger, strict_same_event_dates=False)
+
+
+def resolve_strict(
+    records: list[dict[str, str]],
+    decisions: list[dict[str, Any]],
+    ledger: dict[str, Any],
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
+    """Resolve with the strict /2 same-event date policy.
+
+    ``resolve`` preserves schema ``t2f-decisions/1`` replay compatibility,
+    including legitimate cross-day ``same_event`` corroboration.  Schema
+    ``t2f-decisions/2`` callers route here so every ``same_event`` member must
+    have an occurrence day equal to the primary record's occurrence day.
+    """
+    return _resolve(records, decisions, ledger, strict_same_event_dates=True)
+
+
+def _resolve(
+    records: list[dict[str, str]],
+    decisions: list[dict[str, Any]],
+    ledger: dict[str, Any],
+    *,
+    strict_same_event_dates: bool,
+) -> tuple[list[dict[str, str]], list[dict[str, Any]]]:
     indexed, by_ref, by_id, base_keys = _index_records(records)
     namespace, ledger_timezone, raw_checks = _read_ledger(ledger)
     if not isinstance(decisions, list):
@@ -1428,6 +1490,7 @@ def resolve(
         base_keys=base_keys,
         ledger_namespace=namespace,
         ledger_timezone=ledger_timezone,
+        strict_same_event_dates=strict_same_event_dates,
     )
 
     # Coverage: each record must be claimed exactly once.

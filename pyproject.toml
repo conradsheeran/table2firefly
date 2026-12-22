@@ -1,6 +1,6 @@
 [project]
 name = "table2firefly"
-version = "0.1.0"
+version = "0.2.0"
 description = "Local statement evidence adapter that compiles decisions into Firefly III import files"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"

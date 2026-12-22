@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from table2firefly.decisions import resolve
+from table2firefly.decisions import resolve, resolve_strict
 from table2firefly.models import RECORD_COLUMNS, RESOLVED_DECISION_COLUMNS, Problem, digest
 
 NAMESPACE = "synthetic-ledger"
@@ -2521,3 +2521,228 @@ def test_resolved_t2f_business_columns_are_on_primary_import_row_only() -> None:
     assert txs[0]["currency_code"] == "CNY"
     assert txs[0]["foreign_amount"] == "10.00"
     assert txs[0]["foreign_currency_code"] == "USD"
+
+
+# ---------------------------------------------------------------------------
+# Second-release strict validation follow-ups
+# ---------------------------------------------------------------------------
+
+
+def test_same_event_rejects_undeclared_extra_currency() -> None:
+    primary = record("r1", direction="out", amount="30.00", currency="CNY")
+    corroborator = record(
+        "r2",
+        direction="out",
+        amount="30.00",
+        currency="CNY",
+        foreign_amount="10.00",
+        foreign_currency="USD",
+    )
+    decision = import_decision(
+        "d1",
+        {"r1": "primary", "r2": "same_event"},
+        tx=transaction(amount_from="r1.amount"),
+    )
+    check = check_not_found("d1", ["syn-record-r1", "syn-record-r2"])
+    expect_problem(
+        lambda: resolve([primary, corroborator], [decision], ledger(check)),
+        6,
+        code="same_event_currency_undeclared",
+        field="amount",
+    )
+
+    declared = import_decision(
+        "d1",
+        {"r1": "primary", "r2": "same_event"},
+        tx=transaction(amount_from="r1.amount", foreign_from="r2.foreign_amount"),
+    )
+    _, txs = resolve([primary, corroborator], [declared], ledger(check))
+    assert txs[0]["amount"] == "30.00"
+    assert txs[0]["currency_code"] == "CNY"
+    assert txs[0]["foreign_amount"] == "10.00"
+    assert txs[0]["foreign_currency_code"] == "USD"
+
+    existing = existing_decision("d1", {"r1": "primary", "r2": "same_event"})
+    existing_check = check_matched("d1", ["syn-record-r1", "syn-record-r2"])
+    expect_problem(
+        lambda: resolve([primary, corroborator], [existing], ledger(existing_check)),
+        6,
+        code="same_event_currency_undeclared",
+        field="amount",
+    )
+
+
+def test_existing_rejects_unexplained_second_currency() -> None:
+    primary = record(
+        "r1",
+        direction="out",
+        amount="30.00",
+        currency="CNY",
+        foreign_amount="10.00",
+        foreign_currency="USD",
+    )
+    decision = existing_decision("d1")
+    check = check_matched("d1", ["syn-record-r1"])
+    expect_problem(
+        lambda: resolve([primary], [decision], ledger(check)),
+        6,
+        code="existing_currency_unexplained",
+        field="currency_code",
+    )
+
+
+def test_duplicate_evidence_requires_dates_on_both_records() -> None:
+    target = record(
+        "r1",
+        direction="out",
+        amount="30.00",
+        currency="CNY",
+        occurred_at="2026-10-01T09:30:00",
+    )
+    missing_duplicate = record(
+        "r2", direction="out", amount="30.00", currency="CNY", occurred_at=""
+    )
+    import_dec = import_decision("d1", {"r1": "primary"}, tx=transaction(amount_from="r1.amount"))
+    exclude = exclude_decision(
+        "d2",
+        {"r2": "primary"},
+        reason_code="duplicate_evidence",
+        duplicate_of="d1",
+    )
+    import_check = check_not_found("d1", ["syn-record-r1"])
+    expect_problem(
+        lambda: resolve([target, missing_duplicate], [import_dec, exclude], ledger(import_check)),
+        5,
+        code="duplicate_time_unproven",
+        field="occurred_at",
+    )
+
+    target_without_date = record(
+        "r1", direction="out", amount="30.00", currency="CNY", occurred_at=""
+    )
+    duplicate = record(
+        "r2",
+        direction="out",
+        amount="30.00",
+        currency="CNY",
+        occurred_at="2026-10-01T09:30:00",
+    )
+    existing_dec = existing_decision("d1", {"r1": "primary"})
+    exclude_existing = exclude_decision(
+        "d2",
+        {"r2": "primary"},
+        reason_code="duplicate_evidence",
+        duplicate_of="d1",
+    )
+    existing_check = check_matched("d1", ["syn-record-r1"])
+    expect_problem(
+        lambda: resolve(
+            [target_without_date, duplicate],
+            [existing_dec, exclude_existing],
+            ledger(existing_check),
+        ),
+        5,
+        code="duplicate_time_unproven",
+        field="occurred_at",
+    )
+
+
+def test_strict_same_event_date_policy_is_opt_in_for_v2() -> None:
+    primary = record(
+        "r1",
+        direction="out",
+        amount="30.00",
+        currency="CNY",
+        occurred_at="2026-10-01T09:30:00",
+    )
+    different_day = record(
+        "r2",
+        direction="neutral",
+        amount="30.00",
+        currency="CNY",
+        occurred_at="2026-10-02T09:30:00",
+    )
+    decision = import_decision(
+        "d1",
+        {"r1": "primary", "r2": "same_event"},
+        tx=transaction(amount_from="r1.amount"),
+    )
+    check = check_not_found("d1", ["syn-record-r1", "syn-record-r2"])
+
+    # /1 keeps accepting legitimate cross-day corroboration with unchanged output.
+    rows, txs = resolve([primary, different_day], [decision], ledger(check))
+    assert len(txs) == 1
+    assert txs[0]["amount"] == "30.00"
+    assert txs[0]["currency_code"] == "CNY"
+    assert txs[0]["record_ids"] == ["syn-record-r1", "syn-record-r2"]
+    assert txs[0]["external_id"] == "t2f1_" + digest(["t2f1", NAMESPACE, "syn-record-r1"])
+    assert row_by_ref(rows, "r2")["member_role"] == "same_event"
+
+    expect_problem(
+        lambda: resolve_strict([primary, different_day], [decision], ledger(check)),
+        5,
+        code="same_event_date_conflict",
+        field="occurred_at",
+    )
+
+    missing_date = record("r2", direction="neutral", amount="30.00", currency="CNY", occurred_at="")
+    expect_problem(
+        lambda: resolve_strict([primary, missing_date], [decision], ledger(check)),
+        6,
+        code="same_event_date_unproven",
+        field="occurred_at",
+    )
+
+    primary_without_date = record(
+        "r1", direction="out", amount="30.00", currency="CNY", occurred_at=""
+    )
+    member_with_date = record(
+        "r2",
+        direction="neutral",
+        amount="30.00",
+        currency="CNY",
+        occurred_at="2026-10-01T09:30:00",
+    )
+    decision_from_member = import_decision(
+        "d1",
+        {"r1": "primary", "r2": "same_event"},
+        tx=transaction(amount_from="r1.amount", date_from="r2.occurred_at"),
+    )
+    expect_problem(
+        lambda: resolve_strict(
+            [primary_without_date, member_with_date],
+            [decision_from_member],
+            ledger(check),
+        ),
+        6,
+        code="same_event_date_unproven",
+        field="occurred_at",
+    )
+
+    same_day = record(
+        "r2",
+        direction="neutral",
+        amount="30.00",
+        currency="CNY",
+        occurred_at="2026-10-01",
+        time_precision="day",
+    )
+    assert resolve([primary, same_day], [decision], ledger(check)) == resolve_strict(
+        [primary, same_day], [decision], ledger(check)
+    )
+
+    existing_member = record(
+        "r2",
+        direction="neutral",
+        amount="30.00",
+        currency="CNY",
+        occurred_at="2026-10-02T09:30:00",
+    )
+    existing = existing_decision("d1", {"r1": "primary", "r2": "same_event"})
+    existing_check = check_matched("d1", ["syn-record-r1", "syn-record-r2"])
+    expect_problem(
+        lambda: resolve_strict([primary, existing_member], [existing], ledger(existing_check)),
+        5,
+        code="same_event_date_conflict",
+        field="occurred_at",
+    )
