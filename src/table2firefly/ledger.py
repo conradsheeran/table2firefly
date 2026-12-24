@@ -51,16 +51,37 @@ _AMOUNT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 _TX_TYPES = frozenset({"withdrawal", "deposit", "transfer"})
 _DIRECTIONS = frozenset({"in", "out"})
 _PRECISIONS = frozenset({"day", "second"})
-_RESULTS = frozenset({"not_found", "matched"})
+_RESULTS = frozenset({"not_found", "matched", "asset_reviewed"})
 _ITEM_KINDS = frozenset(
-    {"new", "existing", "net", "withdrawal", "write_off", "no_movement", "pending"}
+    {
+        "new",
+        "existing",
+        "net",
+        "withdrawal",
+        "write_off",
+        "no_movement",
+        "pending",
+        "equivalent_set",
+        "reconciliation_only",
+    }
 )
-_ITEM_KINDS_WITH_CHECK = frozenset({"new", "existing", "net", "withdrawal"})
+_ITEM_KINDS_WITH_CHECK = frozenset(
+    {
+        "new",
+        "existing",
+        "net",
+        "withdrawal",
+        "equivalent_set",
+        "reconciliation_only",
+    }
+)
+_ASSET_REVIEWED_POLICY = "aggregate_fund_income"
 
 _BASE_CHECK_KEYS = frozenset(
     {"check_id", "decision_id", "item_id", "record_ids", "checked_at", "scope", "result"}
 )
 _MATCHED_CHECK_KEYS = frozenset({"group_id", "journals"})
+_ASSET_REVIEWED_CHECK_KEYS = frozenset({"asset_account_id", "policy"})
 _JOURNAL_KEYS = frozenset({"journal_id", "type", "date", "precision", "sides"})
 _BASE_SIDE_KEYS = frozenset({"account_id", "direction", "amount", "currency_code"})
 _FOREIGN_SIDE_KEYS = frozenset({"foreign_amount", "foreign_currency_code"})
@@ -131,6 +152,9 @@ class _Check:
     result: str
     group_id: str | None = None
     journals: tuple[_Journal, ...] = ()
+    asset_account_id: str = ""
+    policy: str = ""
+    order_record_ids: tuple[str, ...] | None = None
 
     @property
     def journal_ids(self) -> frozenset[str]:
@@ -208,6 +232,22 @@ def _validate_record_ids(value: Any, *, ref: str, code: str = "invalid_check") -
     for item in value:
         if not isinstance(item, str) or item == "" or item in seen:
             raise Problem(code, 5, ref=ref, field="record_ids")
+        seen.add(item)
+        result.append(item)
+    return tuple(result)
+
+
+def _validate_order_record_ids(
+    value: Any, *, ref: str, record_ids: tuple[str, ...]
+) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise Problem("invalid_check", 5, ref=ref, field="order_record_ids")
+    full = set(record_ids)
+    seen: set[str] = set()
+    result: list[str] = []
+    for item in value:
+        if not isinstance(item, str) or item == "" or item in seen or item not in full:
+            raise Problem("invalid_check", 5, ref=ref, field="order_record_ids")
         seen.add(item)
         result.append(item)
     return tuple(result)
@@ -489,12 +529,14 @@ def _parse_check(
     expected = set(_BASE_CHECK_KEYS)
     if result == "matched":
         expected |= _MATCHED_CHECK_KEYS
+    elif result == "asset_reviewed":
+        expected |= _ASSET_REVIEWED_CHECK_KEYS
     keys = set(raw)
-    if keys != expected:
-        extra = keys - expected
-        if extra:
-            raise Problem("invalid_check", 5, ref=ref, field="checks")
-        missing = expected - keys
+    allowed = expected | ({"order_record_ids"} if result == "not_found" else set())
+    if keys - allowed:
+        raise Problem("invalid_check", 5, ref=ref, field="checks")
+    missing = expected - keys
+    if missing:
         raise Problem("invalid_check", 5, ref=ref, field=sorted(missing)[0])
 
     check_id = raw.get("check_id")
@@ -513,6 +555,11 @@ def _parse_check(
     assert isinstance(item_id, str)
 
     record_ids = _validate_record_ids(raw.get("record_ids"), ref=decision_id)
+    order_record_ids: tuple[str, ...] | None = None
+    if result == "not_found" and "order_record_ids" in raw:
+        order_record_ids = _validate_order_record_ids(
+            raw.get("order_record_ids"), ref=decision_id, record_ids=record_ids
+        )
 
     checked_at = raw.get("checked_at")
     if not _valid_checked_at(checked_at):
@@ -530,6 +577,8 @@ def _parse_check(
 
     group_id: str | None = None
     journals: list[_Journal] = []
+    asset_account_id = ""
+    policy = ""
     if result == "matched":
         raw_group_id = raw.get("group_id")
         if not _is_id(raw_group_id):
@@ -552,6 +601,19 @@ def _parse_check(
                 raise Problem("duplicate_existing_journal", 5, ref=decision_id, field="journal_id")
             seen_journal_ids.add(journal.journal_id)
             journals.append(journal)
+    elif result == "asset_reviewed":
+        raw_asset_account_id = raw.get("asset_account_id")
+        if not _is_id(raw_asset_account_id):
+            raise Problem("invalid_check", 5, ref=decision_id, field="asset_account_id")
+        assert isinstance(raw_asset_account_id, str)
+        known_account = accounts.get(raw_asset_account_id)
+        if known_account is not None and known_account.get("type") != "asset":
+            raise Problem("invalid_check", 5, ref=decision_id, field="asset_account_id")
+        raw_policy = raw.get("policy")
+        if not isinstance(raw_policy, str) or raw_policy != _ASSET_REVIEWED_POLICY:
+            raise Problem("invalid_check", 5, ref=decision_id, field="policy")
+        asset_account_id = raw_asset_account_id
+        policy = raw_policy
 
     return _Check(
         check_id=check_id,
@@ -563,6 +625,9 @@ def _parse_check(
         result=result,
         group_id=group_id,
         journals=tuple(journals),
+        asset_account_id=asset_account_id,
+        policy=policy,
+        order_record_ids=order_record_ids,
     )
 
 
@@ -746,6 +811,12 @@ def _validate_normalized_item(
             raise Problem("invalid_item", 5, ref=decision_id, field="existing_group_id")
         if "existing_journal_id" in item and not _is_id(item.get("existing_journal_id")):
             raise Problem("invalid_item", 5, ref=decision_id, field="existing_journal_id")
+    elif kind == "reconciliation_only":
+        if not _is_id(item.get("asset_account_id")):
+            raise Problem("invalid_item", 5, ref=decision_id, field="asset_account_id")
+        item_policy = item.get("policy")
+        if not isinstance(item_policy, str) or item_policy == "":
+            raise Problem("invalid_item", 5, ref=decision_id, field="policy")
 
     return item_id, kind, tuple(refs), record_ids
 
@@ -765,6 +836,14 @@ def _proof_for_check(check: _Check) -> dict[str, Any]:
             journal.as_proof_dict()
             for journal in sorted(check.journals, key=lambda journal: journal.journal_id)
         ]
+    elif check.result == "asset_reviewed":
+        assert check.asset_account_id and check.policy
+        proof["checked_at"] = check.checked_at
+        proof["scope"] = check.scope
+        proof["asset_account_id"] = check.asset_account_id
+        proof["policy"] = check.policy
+    elif check.result == "not_found" and check.order_record_ids is not None:
+        proof["order_record_ids"] = sorted(check.order_record_ids)
     return proof
 
 
@@ -777,11 +856,31 @@ def _bind_item(
     decision_id: str,
     omit_ambiguous: bool = False,
 ) -> dict[str, Any] | None:
-    expected_result = "not_found" if kind in {"new", "net", "withdrawal"} else "matched"
+    if kind in {"new", "net", "withdrawal", "equivalent_set"}:
+        expected_result = "not_found"
+    elif kind == "existing":
+        expected_result = "matched"
+    else:
+        expected_result = "asset_reviewed"
     if check.result != expected_result:
         raise Problem("check_result_mismatch", 5, ref=decision_id, field="result")
     if set(check.record_ids) != set(record_ids):
         raise Problem("check_record_ids_mismatch", 5, ref=decision_id, field="record_ids")
+    if kind == "equivalent_set":
+        if check.order_record_ids is None:
+            raise Problem(
+                "check_order_record_ids_mismatch",
+                5,
+                ref=decision_id,
+                field="order_record_ids",
+            )
+    elif check.order_record_ids is not None:
+        raise Problem(
+            "check_order_record_ids_mismatch",
+            5,
+            ref=decision_id,
+            field="order_record_ids",
+        )
     if kind == "existing":
         assert check.group_id is not None
         if item.get("existing_group_id") != check.group_id:
@@ -797,6 +896,13 @@ def _bind_item(
             if omit_ambiguous:
                 return None
             raise Problem("ambiguous_matched_side", 6, ref=decision_id, field="existing_journal_id")
+    elif kind == "reconciliation_only":
+        if item.get("asset_account_id") != check.asset_account_id:
+            raise Problem(
+                "check_asset_account_mismatch", 5, ref=decision_id, field="asset_account_id"
+            )
+        if item.get("policy") != check.policy:
+            raise Problem("check_policy_mismatch", 5, ref=decision_id, field="policy")
     return _proof_for_check(check)
 
 

@@ -45,7 +45,11 @@ MAX_LEGACY_RECEIPTS_BYTES = 64 * 1024 * 1024
 MAX_READBACK_BYTES = 64 * 1024 * 1024
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_CURRENCY_RE = re.compile(r"^[A-Z]{3}$")
+_AMOUNT_TEXT_RE = re.compile(r"^[0-9]+(?:\.[0-9]+)?$")
 _V2_EVENT_SAFE_RE = re.compile(r"^(?:r|tx|d|e|ev)[1-9][0-9]{0,5}$")
+_RECONCILIATION_KIND = "reconciliation_only"
+_RECONCILIATION_EXTENSIONS = frozenset({"equivalent_set", _RECONCILIATION_KIND})
 _DEFERRED_CAUSES = frozenset({"fact_unconfirmed", "account_unmapped", "unsupported_expression"})
 _CAUSE_HINTS = {
     "fact_unconfirmed": "confirm the missing factual basis before exporting",
@@ -81,6 +85,17 @@ _PLAN_KEYS = frozenset(
         "deferred",
         "transactions",
     }
+)
+_PLAN_OPTIONAL_KEYS = frozenset({_RECONCILIATION_KIND})
+_COUNT_KEYS = (
+    "records",
+    "events",
+    "items",
+    "selected_events",
+    "deferred_events",
+    "selected_items",
+    "deferred_items",
+    "transactions",
 )
 
 
@@ -134,6 +149,12 @@ def _import_history() -> Any:
     from . import history
 
     return history
+
+
+def _import_reconciliation() -> Any:
+    from . import reconciliation
+
+    return reconciliation
 
 
 # ---------------------------------------------------------------------------
@@ -361,6 +382,98 @@ def _plan_error(field: str) -> Problem:
     return Problem("plan_contract", 6, field=field)
 
 
+def _validate_reconciliation_extension(
+    plan: dict[str, Any],
+    items: list[dict[str, Any]],
+    counts: dict[str, Any],
+    build: BatchBuild,
+) -> None:
+    reconciliation_items = [item for item in items if item.get("kind") == _RECONCILIATION_KIND]
+    if not reconciliation_items:
+        if _RECONCILIATION_KIND in plan or _RECONCILIATION_KIND in counts:
+            raise _plan_error(_RECONCILIATION_KIND)
+        return
+    if _RECONCILIATION_KIND not in plan or _RECONCILIATION_KIND not in counts:
+        raise _plan_error(_RECONCILIATION_KIND)
+    selected_count = counts[_RECONCILIATION_KIND]
+    if (
+        not isinstance(selected_count, int)
+        or isinstance(selected_count, bool)
+        or selected_count < 0
+    ):
+        raise _plan_error(f"counts.{_RECONCILIATION_KIND}")
+
+    summary = plan.get(_RECONCILIATION_KIND)
+    if not isinstance(summary, dict):
+        raise _plan_error(_RECONCILIATION_KIND)
+    selected_items: list[dict[str, Any]] = []
+    for item in reconciliation_items:
+        for key in ("external_id", "anchor_record_id", "anchor"):
+            if key in item and item.get(key) != "":
+                raise _plan_error(
+                    "items.anchor_record_id" if key != "external_id" else "items.external_id"
+                )
+        for key in ("outputs", "omitted_active", "external_ids"):
+            if key in item and item.get(key) != []:
+                raise _plan_error(f"items.{key}")
+        if item.get("status") == "selected":
+            selected_items.append(item)
+            reconciliation = item.get("reconciliation")
+            if not isinstance(reconciliation, dict) or not reconciliation:
+                raise _plan_error("items.reconciliation")
+            amount = reconciliation.get("amount")
+            currency = reconciliation.get("currency_code")
+            if (
+                not isinstance(amount, str)
+                or len(amount) > 100
+                or _AMOUNT_TEXT_RE.fullmatch(amount) is None
+                or not isinstance(currency, str)
+                or _CURRENCY_RE.fullmatch(currency) is None
+            ):
+                raise _plan_error("items.reconciliation")
+    if len(selected_items) != selected_count:
+        raise _plan_error(f"counts.{_RECONCILIATION_KIND}")
+
+    rec_event_ids = {
+        item.get("event_id")
+        for item in reconciliation_items
+        if isinstance(item.get("event_id"), str)
+    }
+    rec_refs = {
+        ref
+        for item in reconciliation_items
+        if isinstance(item.get("refs"), list)
+        for ref in item["refs"]
+        if isinstance(ref, str)
+    }
+    rec_record_ids = {row["record_id"] for row in build.rows if row.get("ref") in rec_refs}
+    for transaction in plan.get("transactions", []):
+        if not isinstance(transaction, dict):
+            continue
+        record_ids = transaction.get("record_ids")
+        if transaction.get("decision_id") in rec_event_ids or (
+            isinstance(record_ids, list)
+            and any(record_id in rec_record_ids for record_id in record_ids)
+        ):
+            raise _plan_error("transactions")
+
+    try:
+        recomputed = _import_reconciliation().summarize(items)
+    except Problem:
+        raise _plan_error(_RECONCILIATION_KIND) from None
+    except TypeError, ValueError, KeyError:
+        raise _plan_error(_RECONCILIATION_KIND) from None
+    if not isinstance(recomputed, dict):
+        raise _plan_error(_RECONCILIATION_KIND)
+    if type(recomputed.get("items")) is not int or recomputed.get("items") != selected_count:
+        raise _plan_error(_RECONCILIATION_KIND)
+    try:
+        if canonical(summary) != canonical(recomputed):
+            raise _plan_error(_RECONCILIATION_KIND)
+    except ValueError:
+        raise _plan_error(_RECONCILIATION_KIND) from None
+
+
 def _validate_plan(
     plan: Any,
     build: BatchBuild,
@@ -371,9 +484,10 @@ def _validate_plan(
 ) -> dict[str, Any]:
     if not isinstance(plan, dict):
         raise _plan_error("plan")
-    if not set(plan) >= _PLAN_KEYS:
+    plan_keys = frozenset(plan)
+    if not plan_keys >= _PLAN_KEYS:
         raise _plan_error("plan")
-    if not set(plan) <= _PLAN_KEYS:
+    if not plan_keys <= (_PLAN_KEYS | _PLAN_OPTIONAL_KEYS):
         raise _plan_error("plan")
     if plan.get("schema") != PLAN_SCHEMA:
         raise _plan_error("schema")
@@ -386,17 +500,12 @@ def _validate_plan(
     counts = plan.get("counts")
     if not isinstance(counts, dict):
         raise _plan_error("counts")
-    for key in (
-        "records",
-        "events",
-        "items",
-        "selected_events",
-        "deferred_events",
-        "selected_items",
-        "deferred_items",
-        "transactions",
-    ):
+    for key in _COUNT_KEYS:
         value = counts.get(key)
+        if not isinstance(value, int) or isinstance(value, bool) or value < 0:
+            raise _plan_error("counts")
+    if _RECONCILIATION_KIND in counts:
+        value = counts[_RECONCILIATION_KIND]
         if not isinstance(value, int) or isinstance(value, bool) or value < 0:
             raise _plan_error("counts")
     evidence = plan.get("evidence")
@@ -437,6 +546,8 @@ def _validate_plan(
         if item_key in seen_items:
             raise _plan_error("items")
         seen_items.add(item_key)
+
+    _validate_reconciliation_extension(plan, items, counts, build)
 
     selected = plan.get("selected")
     deferred = plan.get("deferred")
@@ -640,7 +751,7 @@ def _items_report_bytes(
     mode: str,
     plan: dict[str, Any],
 ) -> bytes:
-    payload = {
+    payload: dict[str, Any] = {
         "schema": V2_ITEMS_SCHEMA,
         "batch_id": build.batch_id,
         "revision_id": revision_id,
@@ -651,6 +762,8 @@ def _items_report_bytes(
         "selected": plan["selected"],
         "deferred": plan["deferred"],
     }
+    if _RECONCILIATION_KIND in plan:
+        payload[_RECONCILIATION_KIND] = plan[_RECONCILIATION_KIND]
     return (canonical(payload) + "\n").encode("utf-8")
 
 
@@ -668,7 +781,7 @@ def _review_report_bytes(
     plan_digest: str,
     diagnostics: list[dict[str, Any]],
 ) -> bytes:
-    report = {
+    report: dict[str, Any] = {
         "schema": V2_REVIEW_SCHEMA,
         "batch_id": build.batch_id,
         "revision_id": revision_id,
@@ -683,6 +796,8 @@ def _review_report_bytes(
         "diagnostics": diagnostics,
         "artifacts": ["resolved.csv", "items.json", "transactions.jsonl"],
     }
+    if _RECONCILIATION_KIND in plan:
+        report[_RECONCILIATION_KIND] = plan[_RECONCILIATION_KIND]
     return (canonical(report) + "\n").encode("utf-8")
 
 
@@ -820,6 +935,21 @@ def _load_history_baseline(
     return ancestor_state, head_digest, True
 
 
+def _events_use_new_expression(events: list[dict[str, Any]]) -> bool:
+    for event in events:
+        items = event.get("items")
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            if item.get("kind") in _RECONCILIATION_EXTENSIONS:
+                return True
+            if "independence" in item:
+                return True
+    return False
+
+
 def _evaluate_v2(args: argparse.Namespace) -> _V2Plan:
     if getattr(args, "draft", False):
         raise Problem("invalid_arguments", 2, field="draft")
@@ -857,38 +987,68 @@ def _evaluate_v2(args: argparse.Namespace) -> _V2Plan:
     )
 
     partial = bool(getattr(args, "partial", False))
-    plan_raw = planning.plan(
-        [dict(row) for row in build.rows],
-        [dict(event) for event in loaded.events],
-        ledger,
-        history_state,
-        partial=partial,
-        header=loaded.header,
-        batch_id=build.batch_id,
-    )
-    plan = _validate_plan(
-        plan_raw,
-        build,
-        loaded=loaded,
-        ledger_digest=ledger_digest,
-        partial=partial,
-    )
-    if replay_candidate and not plan["transactions"]:
-        # Zero-row exports have no issued history commit to replay and must
-        # always pin the current history head.
-        raise Problem("history_baseline_mismatch", 4, field="expect_history")
     mode = _mode_label(partial)
+
+    def evaluate(*, legacy: bool = False) -> tuple[dict[str, Any], str]:
+        plan_args: dict[str, Any] = {
+            "partial": partial,
+            "header": loaded.header,
+            "batch_id": build.batch_id,
+        }
+        if legacy:
+            plan_args["_legacy_candidates"] = True
+        plan_raw = planning.plan(
+            [dict(row) for row in build.rows],
+            [dict(event) for event in loaded.events],
+            ledger,
+            history_state,
+            **plan_args,
+        )
+        plan = _validate_plan(
+            plan_raw,
+            build,
+            loaded=loaded,
+            ledger_digest=ledger_digest,
+            partial=partial,
+        )
+        if replay_candidate and not plan["transactions"]:
+            # Zero-row exports have no issued history commit to replay and must
+            # always pin the current history head.
+            raise Problem("history_baseline_mismatch", 4, field="expect_history")
+        revision_id = _revision_id_v2(
+            build,
+            ledger_digest=ledger_digest,
+            loaded=loaded,
+            mode=mode,
+            plan=plan,
+            parent_history_digest=expect_history,
+        )
+        return plan, revision_id
+
+    plan, revision_id = evaluate()
+    if replay_candidate and partial and not _events_use_new_expression(loaded.events):
+        issued = history_mod.issued_revision_at(
+            args.history,
+            namespace,
+            expect_history,
+            build.batch_id,
+        )
+        if (
+            isinstance(issued, str)
+            and _HEX64_RE.fullmatch(issued) is not None
+            and revision_id != issued
+        ):
+            try:
+                legacy_plan, legacy_revision = evaluate(legacy=True)
+            except Problem:
+                pass
+            else:
+                if legacy_revision == issued:
+                    plan, revision_id = legacy_plan, legacy_revision
+
     status = _plan_status(plan, partial=partial)
     diagnostics = _deferred_diagnostics(plan) if plan["deferred"] else []
     plan_digest = digest(plan)
-    revision_id = _revision_id_v2(
-        build,
-        ledger_digest=ledger_digest,
-        loaded=loaded,
-        mode=mode,
-        plan=plan,
-        parent_history_digest=expect_history,
-    )
     return _V2Plan(
         build=build,
         ledger=ledger,

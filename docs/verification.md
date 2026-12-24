@@ -1,8 +1,8 @@
-# 验收记录（0.2.0 `/2` 合成验证范围与 0.1.0 保留实测）
+# 验收记录（0.2.1 `/2` 合成验证范围与 0.1.0 保留实测）
 
-**版本状态**：0.2.0 的 `/2` 已落盘实现，并已由本地合成自动化测试覆盖；本轮复核运行 `uv run --offline --no-sync pytest -q` 通过。**尚未进行** `/2` 在空白隔离官方 Data Importer/Core 中的外部导入与账本回读，因此 `/2` 不能宣称“官方兼容已验证”。以下 0.1.0 的隔离导入实测和本地记录原样保留，仅属于 0.1.0 基线与所列固定版本/场景。
+**版本状态**：0.2.1 的 `/2` 已落盘实现，并已由本地合成自动化测试覆盖；本轮复核运行 `uv run --offline --no-sync pytest -q` 通过。**尚未进行** `/2` 在空白隔离官方 Data Importer/Core 中的外部导入与账本回读，因此 `/2` 不能宣称“官方兼容已验证”。以下 0.1.0 的隔离导入实测和本地记录原样保留，仅属于 0.1.0 基线与所列固定版本/场景。
 
-## 0.2.0 `/2` 已验证的合成类别与限制
+## 0.2.1 `/2` 已验证的合成类别与限制
 
 所有 `/2` 自动化输入均为虚构的 CCB/Alipay 等合成账单、账本、规则、决定、回读与临时目录；不读取真实账单、`private/`、`batches/`、生产账本，不联网，不写正式账本。本轮本地合成测试覆盖：
 
@@ -12,6 +12,7 @@
 - **清偿分配与基金内部双腿**（`tests/test_settlement.py`）：信用消费 `withdrawal` 与还款本金 `transfer` 不重复记支出；一对多/多对一分配、部分还款保留消费未清偿余额、还款本金必须全部分配、超额/重复分配/缺少 `settles` 边硬错误、裸 `settles` 待核、费用独立于本金；已有 `matched` 的 `existing` 信用项凭 canonical `matched` 证明与明确 journal 可参与分配且只读不重发；`fund_internal` 必须使用配对的不同来源记录（`out`/`in`、同币同额同日、记录 ID 不同）并投影为一笔资产到资产的 `transfer`，单条 `neutral` 或仅 `basis.semantic="fund_internal"` 保持待核。
 - **历史、回读与部分成功**（`tests/test_history.py`、`tests/test_v2_acceptance.py`、`tests/test_cli_v2.py`）：append-only 历史、`issued/active/absent/frozen` 状态与 `active/absent/conflict/soft_deleted/unknown` 回读状态、完整/可信/时效回读质量、逐项单调与旧回读不能解冻/覆盖、同时间冲突与未来观测拒绝、粘滞冻结、旧历史 `--mode legacy` 显式冻结、同父并发与崩溃恢复、身份/证据指纹及来源映射变化检测、`issue` 与 `readback` 幂等/冲突、`active` 输出只在有可重试兄弟时剔除并记 `omitted_active`、零输出历史预检、部分成功只对 `absent` 项保留原 `external_id` 补充导出、`active` 项改为 `existing` 只读；只读模式（`view`、`history-status`、`validate --v2 --dry-run` 不写文件/历史，`history-readback` 只追加本地历史）亦在测试中断言。
 - **`/2` CLI 与文件投影**（`tests/test_cli_v2.py`、`tests/test_v2_acceptance.py`）：`--v2` 专属选项与 `/1` 选项拒绝、分片头/账本/规则/批次/历史摘要绑定、严格与 `--partial` 状态及无空 CSV、`reviews/<revision_id>/` 与 `exports/<revision_id>/` 产物、历史幂等重放、提现主笔+手续费多行和拆项多输出经 `firefly.render` 的 CSV/JSON 投影、`t2f1_`/`t2f2_` 身份、对账与校验和；文件只写本地输出目录，不发布半成品。
+- **0.2.1 同额独立消费、等价集合与仅对账收益**（`tests/test_purchase_proofs.py`、`tests/test_reconciliation.py`、`tests/test_planning_021.py`、`tests/test_cli_021.py`、`tests/test_v021_acceptance.py` 及 `tests/test_history.py` 0.2.1 增量用例）：覆盖 `new.independence` 独立平台支出逐对验证、`equivalent_set` 金额多重集守恒与 `order_<digest>` 确定性 `part`/部分成功补发（`order_record_ids`、`omitted_active`）、同批消费来源映射冲突（`batch_source_mapping_conflict`）、`reconciliation_only` 与 `asset_reviewed` 审核/规则绑定及按币种汇总，以及纯本批候选归类（`batch_pairs`）与 `reconciliation_only` 历史证据防绕过。
 - **0.1 回归**：既有来源识别、证据批次、`/1` 决定解析、导入投影与 PowerShell/CLI 合成测试继续作为回归基线，`tests/test_merge_flow.py` 等保留；这些只证明 0.1 冻结路径。
 
 ### 尚未验证 / 不得外推

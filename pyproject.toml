@@ -1,6 +1,6 @@
 [project]
 name = "table2firefly"
-version = "0.2.0"
+version = "0.2.1"
 description = "Local statement evidence adapter that compiles decisions into Firefly III import files"
 readme = "README.md"
 requires-python = ">=3.14,<3.15"
@@ -33,10 +33,12 @@ packages = ["src/table2firefly"]
 only-include = [
     "src/table2firefly",
     "docs/acceptance.md",
+    "docs/decisions-v2.md",
     "docs/design.md",
     "docs/heng.md",
     "docs/implementation.md",
     "docs/importer-contract.md",
+    "docs/settlement.md",
     "docs/sources.md",
     "docs/verification.md",
     "CONTEXT.md",

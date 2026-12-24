@@ -2,9 +2,9 @@
 
 目标是让每条原始记录都能追到一个有依据的处理决定，不是把每行都变成支出或收入。**AI（如「衡」）判断经济语义，用户确认自己的偏好，程序只核验客观事实与表示边界。** 适配器只接受本地文件，不需要 MCP；Notion 规则由「衡」读取，这里只记录规则版本引用。
 
-**版本状态**：0.2.0 的 `/2` 路径已实现，`validate`/`export`/`ledger-digest` 使用显式 `--v2` 选项，历史使用独立的 `history-init`/`history-status`/`history-readback` 命令；契约以 [v2 决定契约](decisions-v2.md)、[结算与基金证明](settlement.md) 和源码为准。0.1.0 的 `/1` 命令、分片和严格门禁保留在文末，旧批次/旧修订不自动迁移。`/1` 与 `/2` 不能混用：`/2` 使用 `t2f-decisions/2` 分片、`schema: "t2f-ledger/2"` 账本、规则绑定和独立的不可变历史目录。
+**版本状态**：0.2.1 在 `/2` 中新增[同额独立消费、等价集合及仅对账收益](#同额独立消费等价集合及仅对账收益)。`validate`/`export`/`ledger-digest` 使用显式 `--v2` 选项，历史使用独立的 `history-init`/`history-status`/`history-readback` 命令；契约以 [v2 决定契约](decisions-v2.md)、[结算与基金证明](settlement.md) 和源码为准。0.1.0 的 `/1` 命令、分片和严格门禁保留在文末，旧批次/旧修订不自动迁移。`/1` 与 `/2` 不能混用：`/2` 使用 `t2f-decisions/2` 分片、`schema: "t2f-ledger/2"` 账本、规则绑定和独立的不可变历史目录。
 
-## 0.2.0 `/2` 命令与文件顺序
+## 0.2.1 `/2` 命令与文件顺序
 
 所有命令在项目根执行，使用 `--offline --no-sync`；`--json` 输出一个机器 JSON 对象，诊断只含固定码、短引用和字段名。以下路径均为示例，每批使用新的批次、输出和独立的历史目录。
 
@@ -85,13 +85,13 @@ uv run --offline --no-sync table2firefly history-readback --history private\hist
 
 - 每条原始记录在全批中**恰好归属一个事件**，并恰被一个资金项 `refs` 覆盖；遗漏、双重认领、事件内未覆盖或重复引用都是硬错误。
 - 非待核事件必须有非空 `items`，所有 item 的 `refs` 两两不交、并集恰为 `members`。有事件级 `pending` 时 `items` 可为空；事件级 `pending` 精确键 `{code, reason, causes}`，`causes` 非空且为三主因子集。
-- `item_id` 事件内唯一；除 `pending` item 外必须有 `primary`（属于本 item 的 `refs`）。`refs` 非空、无重复且在事件 `members` 中。
+- `item_id` 事件内唯一；除 `pending` 和由程序派生锚点的 `equivalent_set` 外必须有 `primary`（属于本 item 的 `refs`）。`refs` 非空、无重复且在事件 `members` 中。
 - `new/net/withdrawal` 的 `anchor` 属于事件 `members`；可用同一锚供多个 item/输出，但身份规则会转为 `t2f2_`，历史仍按锚、证据和指纹查重。
 - 普通单个输出、单锚 item：`external_id = "t2f1_" + digest(["t2f1", ledger_namespace, anchor_record_id])`。同锚多项或一个 item 多输出（`withdrawal` 主笔/手续费）：`external_id = "t2f2_" + digest(["t2f2", ledger_namespace, anchor_record_id, item_id] + ([part] if part else []))`。`part` 可为 `main`、`fee`、`fee2` 等。不得以 `ref`、描述或短引用冒充身份；不得换锚/换 ID 绕过历史。
 
 ### `links_complete`、保守耦合与三类主因
 
-`links_complete: true` 是明确声明已交代所有跨事件关联。所有 `links` 会把两端放入同一依赖组件；另外规划会用事件证据粗指纹（来源、上海日期、金额、币种、方向、账户、对方）及拟导出交易粗指纹（类型、双方账户、金额、币种、日期）发现强候选，并自动保守耦合，标 `fact_unconfirmed` 与 `strong_overlap_candidate`。`duplicate_of`/`shares_total_with` 自身还会给源事件附加 `fact_unconfirmed`；不能只依赖一个 `links_complete` 布尔值就忽略候选重叠。
+`links_complete: true` 是明确声明已交代所有跨事件关联。所有 `links` 会把两端放入同一依赖组件；另外规划会用事件证据粗指纹（来源、上海日期、金额、币种、方向、账户、对方）及拟导出交易粗指纹（类型、双方账户、金额、币种、日期）发现强候选，并对未证明独立的候选保守耦合，标 `fact_unconfirmed` 与 `strong_overlap_candidate`。`duplicate_of`/`shares_total_with` 自身还会给源事件附加 `fact_unconfirmed`；不能只依赖一个 `links_complete` 布尔值就忽略候选重叠。
 
 0.2 的**三个待核主因**只能是：
 
@@ -113,12 +113,14 @@ uv run --offline --no-sync table2firefly history-readback --history private\hist
 
 |`kind`|必需键/结构|证明规则与限制|
 |---|---|---|
-|`new`|`item_id,kind,refs,primary,anchor,transaction`；可选 `basis`|`transaction` 沿用 `/1`：`type, source, destination, amount_from, date_from, description`，可选 `book_from, foreign_from, category_id, budget_id, tags, notes`。`amount_from` 必须引用本项 `primary`；`date_from` 只能是 `occurred_at`，`book_from` 只能是 `booked_at`；主方向须明确为 `in`/`out` 且与交易类型一致（withdrawal→out，deposit→in，transfer→out），或对 `neutral/unknown` 用 `basis` 证明。`same_event` 成员须同日且同币种/金额/方向一致；转账另一侧用 `other_leg`（方向须 `in` 且与主/外币侧匹配）；`context` 成员不得有正向金额或明确方向；双币须额外给 `foreign_from` 并逐侧覆盖主记录所有币种。|
+|`new`|`item_id,kind,refs,primary,anchor,transaction`；可选 `basis`、下述独立性证明 `independence`|`transaction` 沿用 `/1`：`type, source, destination, amount_from, date_from, description`，可选 `book_from, foreign_from, category_id, budget_id, tags, notes`。`amount_from` 必须引用本项 `primary`；`date_from` 只能是 `occurred_at`，`book_from` 只能是 `booked_at`；主方向须明确为 `in`/`out` 且与交易类型一致（withdrawal→out，deposit→in，transfer→out），或对 `neutral/unknown` 用 `basis` 证明。`/2` 的 `members` 与 `refs` 均为纯短引用字符串列表，不带 `/1` 角色映射；非 `primary` 引用由程序按客观证据归类——无明确方向且无金额或金额全零者按背景佐证处理（仍须同日），`transfer` 中方向为 `in` 者按转账对侧处理（须同日且与主/外币侧匹配），其余同事件佐证须同日且同币种/金额/方向一致；双币须额外给 `foreign_from` 并逐侧覆盖主记录所有币种。|
 |`net`|同 `new`，另必需非空 `offsets`，每项 `{ref, amount_from, basis}`|这是有明确依据的净额，不是按关键词自动净额化。每个 offset 的 `ref` 在 `refs` 内、非 `primary`、不重复；方向必须明确且与主方向相反；金额为正、同币种、与主记录同日；主记录与每个 offset 必须证明属于同一资金账户（见下文“账户身份证明”；平台文件本身/泛化渠道名/不同文件不构成证明）；额外币种或零额是硬错误；`basis.semantic` 只能 `refund/reversal/cancellation`，字段精确匹配原值且命中下文限定词集。合计不得超过主金额（否则 `net_over_refund` 5）。净额 = 主金额 − offsets 合计，`Decimal` 精确计算；净额 > 0 导出一笔；净额 = 0 不导出但仍必须有 `not_found` 核对项。|
 |`withdrawal`|同 `new`，`transaction.type` 限于 `withdrawal` 或 `transfer`；另必需 `received_from`（`ref.field`）与 `fees` 数组（可为空），每项 `{ref, amount_from, basis}`；`fees` 非空时必填 `fee_destination`，可选 `fee_description`、`fee_category_id`|`received_from.ref` 在 `refs` 内、方向 `in`、金额正、同币种主线、同日；每个 fee 的 `ref` 非 primary/不重复、方向 `out`、正金额、同主线币种、同日且 `basis.semantic` 只能 `fee` 并匹配字段原值且命中费用词集。主记录与到账记录都必须有可证明且**不同**的资金账户身份（缺失/不可定位 `fee_unproven` 6，身份相同 `fee_conservation_mismatch` 5）；每个手续费记录必须与主记录属于同一资金账户（缺失 6，不同 `fee_account_mismatch` 5）。有 fees 时 `主毛额 = received + sum(fees)` 精确成立；若 fees 为空，主毛额必须等于 received，否则 `fee_not_declared` 6。有 fees 时 `fee_destination` 必须是显式费用账户引用，不能等于主 `source`，主交易是 `transfer` 时也不能等于主 `destination`（缺失/空为 `account_unmapped` 6，非法为 `fee_destination_invalid` 5）；费用交易固定 `type:"withdrawal"`、`source=主 source`、`destination=fee_destination`、`amount=该费用金额`、`currency=主币种`、`foreign_*=""`、日期/时间与主交易一致、`description=fee_description` 或手续费证据 `item_raw`（不可得 `fee_description_unproven` 6）、`category_id=fee_category_id`、`budget_id=""`、`tags=主 tags`、`notes=""`；不继承主交易的目的/描述/分类/预算。主交易金额为到账额，保留主播的类型/目的/描述/分类/预算；另按每个费用输出独立交易（`part` 为 `main`、`fee`、`fee2`…）；全部共享 item 的 `refs`，都需要该 item 的 `not_found` 核对。|
 |`write_off`|`item_id,kind,refs,primary,offsets,amount_from,relation`，`relation ∈ {same, opposite}`|`offsets` 是非空目标 item ID 列表，目标只能同事件 `new` 或 `existing`；每个目标全批最多被核销一次；`amount_from` 必须引用本项 primary。`same`：目标和主项同币种同方向，主金额精确等于目标主侧合计（支持 existing + new 混合）；目标照常保留/导出，核销项本身不输出。`opposite`：当前只支持**恰好一个**目标且必须为 `new`，主方向与目标相反、同币种、金额精确等于目标金额，目标与核销主记录须满足与 `net` 相同的账户身份证明（缺失/混合 `write_off_account_unproven` 6，不同具体账户/工具 `write_off_account_mismatch` 5）；被核销的 `new` 目标不再导出，核销项本身不输出。`write_off` 不绑定核对项；不符是硬错误或目标/方向未证明 6。|
 |`existing`|`item_id,kind,refs,primary,existing_group_id`；可选 `existing_journal_id`|只读核对，不导出、不更新已有交易。主证据须有明确方向、金额和币种；`matched` 核对项的 `group_id` 必须等于 `existing_group_id`，选定 journal 必须在核对 `journals` 中。按主方向、金额、币种匹配 journal 的某侧；未指定 `existing_journal_id` 且多个 journal 命中 → `existing_journal_ambiguous` 6；指定或唯一命中后才检查主证据所有币种都被该 journal 的 sides 覆盖（含 `foreign_currency_code`），否则 `existing_currency_unexplained` 6。同一 `group_id` 可由多个 existing 项分别认领不同 journal，但每项必须显式写互不相同的 `existing_journal_id`，且每份核对的完整 journal 组视图规范化后必须完全一致；部分/冲突视图是硬错误 `group_journals_mismatch`，重复 journal 或跨组复用是硬错误。|
 |`no_movement`|公共键与 `primary`，无其它键|任何 `ref` 存在正金额对即硬错误 `no_movement_counter_evidence` 5；其余引用必须全部满足明确零额（显式金额对全为 0），或没有金额对、方向非明确 `in/out` 且状态精确为 `交易关闭`/`已撤销`。金额缺失、仅 `neutral`、关键词或状态词均不够 → `no_movement_unproven` 6（`fact_unconfirmed`）。不导出、不绑定核对。|
+|`equivalent_set`|精确 `{item_id,kind,refs,bank_refs,orders}`|一项独占一个事件，银行扣款与平台订单整体互证；按订单逐笔输出，不按行序配对。见下方合成示例。|
+|`reconciliation_only`|精确 `{item_id,kind,refs,primary,amount_from,asset_account_id,policy,basis}`|仅限已审核的中性基金整体对账收益，一项一条原始证据、一个事件；无导入行或签发。见下方合成示例。|
 |`pending`|精确 `{item_id,kind,refs,code,reason,causes}`（无 `primary`）|保留这些记录和待核原因；`causes` 非空子集三主因，`code` 小写且非 `other`。不导出、不绑定核对。|
 
 所有金额均以正数十进制文本输入并使用 `Decimal`；不支持浮点、NaN、无穷、负号、映射/公式、汇率猜测、隐式补差或四舍五入。当前 `firefly.render` 的币种精度约束仍为 0/2 位，金额上界、日期范围（主日 1984-01-01 起，book date 至 2038-01-16）、时区 `Asia/Shanghai`、日级投影补 `00:00:00` 并标 `time_padded` 等限制同样适用。
@@ -138,7 +140,7 @@ uv run --offline --no-sync table2firefly history-readback --history private\hist
 |`credit_repayment`|`field` 同上，`equals` 含 `还款/信用卡/花呗/白条/信贷/借呗` 之一；主项交易类型只能 `transfer`|
 |`wallet_transfer`|`field` 同上，`equals` 含 `零钱/钱包/余额/充值/提现` 之一；主项交易类型只能 `transfer` 或 `withdrawal`|
 
-其中 `account_raw`、`direction_raw` 虽出现在基础 `field` 列表，但当前所有 `basis` 语义都不接受它们（资金项仍须另满足下面的账户身份证明）；`new/net/withdrawal` 的主项 `basis` 还检查交易类型是否符合上表，缺失/不匹配为硬错误。`basis` 不用于替代核对项或证明确实入账。**注意**：`fund_internal` 的 `basis` 只说明出账腿方向，不能单独使非零基金内部项成立；必须另外提供事件级 `fund_internal` 双腿证明，否则 `fund_internal_unproven` 待核。
+其中 `account_raw`、`direction_raw` 虽出现在基础 `field` 列表，但当前所有 `basis` 语义都不接受它们（资金项仍须另满足下面的账户身份证明）；`new/net/withdrawal` 的主项 `basis` 还检查交易类型是否符合上表，缺失/不匹配为硬错误。`basis` 不用于替代核对项或证明确实入账。**注意**：`fund_internal` 的 `basis` 仅声明基金内部语义，不会覆盖 `from` 腿的 `neutral`/`unknown` 方向，也不能单独使非零基金内部项成立；必须另外提供事件级 `fund_internal` 双腿证明（`from` 须明确 `out`、`to` 须明确 `in`），否则 `fund_internal_unproven`/`fund_internal_direction_unproven` 待核。
 
 **账户身份证明（当前源码规则）**：`net`、`withdrawal`、`write_off(opposite)` 按以下证据判断同一资金账户：
 
@@ -147,6 +149,64 @@ uv run --offline --no-sync table2firefly history-readback --history private\hist
 - **平台来源**（`alipay`、`wechat`）不能只凭同一平台文件或泛化渠道证明：必须在同一来源文件内，并且 `method_raw` 能定位到具体出资工具——带卡号尾号/掩码等尾标识的工具，或余额宝、零钱、花呗、借呗、月付、白条、分付、账户余额等具体钱包。`银行卡`、`余额`、`钱包`、平台名、渠道名等泛化值不可用；不同来源文件也不能仅凭相同 `method_raw` 互证，除非两侧有相同具体 `account_raw`。
 - 无法取得具体账户/工具身份、混合依据或平台文件无具体定位时，为 `net_account_unproven` / `fee_unproven` / `write_off_account_unproven`（6，计划归 `fact_unconfirmed`）；明确不同的具体账户或不同平台工具为 `net_account_mismatch` / `fee_account_mismatch` / `write_off_account_mismatch`（5）。`net` 主项与每个 offset 须同一身份；`write_off(opposite)` 目标与核销主项须同一身份；`withdrawal` 主记录与每个手续费须同一身份，到账记录须有可追溯身份且与主记录**不同**（缺失待核，相同 `fee_conservation_mismatch` 5）。
 - 当前五个来源适配器不会自动生成 `account_raw`；银行单账户模板可依靠不可变文件范围，支付宝/微信必须同时有可定位的 `method_raw`（或两侧具体 `account_raw` 相同）。无法定位时保持待核，不能伪造 `account_raw`、平台文件身份或泛化渠道来绕过。
+
+### 同额独立消费、等价集合及仅对账收益
+
+先辨别碰撞发生在本批还是历史。`strong_overlap_candidate` 是本批待核，可能发生在同一事件的不同输出间；`history_overlap_candidate` 需要有真实历史参与。不要先把同额记录配对，再寻找理由支持这份配对。以下为合成数据，示例只展示资金项与必要核对字段；实际事件仍须写完整 `members`、`links`、`links_complete:true`、`reason` 等。核对中的 ID 换成实际完整 `record_id`，不要抄短引用。
+
+**1. 只有独立平台凭证时**。普通 `new` 可以加 `"independence":{"order_ref":"r3"}`，并使用 `refs:["r3"]`、`primary:"r3"`、`anchor:"r3"`；`transaction` 限于普通单币 `withdrawal`（`amount_from` 为 `<ref>.amount`、`date_from` 为 `<ref>.occurred_at`、已映射资产 `source.id`，禁止 `foreign_from` 和 `book_from`）。同额的另一项也要提交自己的证明，并分别核对 `not_found`。程序读取同来源、同文件、同一带银行前缀与 4 位尾号银行卡（拒绝钱包工具和组合支付）的成功支付事实，以不同的可靠流水和订单、可区分的时间或商户等交叉验证；同批同身份消费若映射到不同 `source.id`，以硬错误 `batch_source_mapping_conflict`（5）阻断。不同描述、分类、订单号或行号本身不能解锁；不能用此表达丢下银行候选或解除真正的历史冲突。
+
+**2. 两侧等价但不能逐笔配对时**。例如同一天、同一卡的银行原件有两条日级扣款，各 8.40；同一平台原件有两笔成功支付，各 8.40，有独立订单与流水。先检查资金工具确属该银行账户、无遗漏扣款、无重复或关联退款反证，再把四条证据归入同一事件，事件只含一个资金项（且不得同时声明 `settlement`、`fund_internal` 或事件级 `pending`）：
+
+```json
+{
+  "item_id":"purchases", "kind":"equivalent_set",
+  "refs":["r1","r2","r3","r4"], "bank_refs":["r1","r2"],
+  "orders":[
+    {"ref":"r3","transaction":{"type":"withdrawal","source":{"id":"101"},"destination":{"id":"201"},"amount_from":"r3.amount","date_from":"r3.occurred_at","description":"合成午餐甲"}},
+    {"ref":"r4","transaction":{"type":"withdrawal","source":{"id":"101"},"destination":{"id":"202"},"amount_from":"r4.amount","date_from":"r4.occurred_at","description":"合成午餐乙"}}
+  ]
+}
+```
+
+不填 `anchor`、`primary` 或银行逐笔对应字段；每笔订单 `transaction` 限于普通单币 `withdrawal`（`amount_from` 为 `<ref>.amount`、`date_from` 为 `<ref>.occurred_at`、同一已映射资产 `source.id`，禁止 `foreign_from` 和 `book_from`）。银行侧限工行/建行单账户原件（`icbc_cny`/`icbc_fx`/`ccb`），须有可区分的记录位置、非空且互不相同的同币种余额和已核实的账户范围；平台订单须有可靠的交易流水号与商家订单号、同一带银行前缀与 4 位尾号的非信用卡银行卡（拒绝信用卡、钱包工具和组合支付）、成功状态，且时间或商户能佐证独立性。同批同身份消费若映射到不同 `source.id`，以硬错误 `batch_source_mapping_conflict`（5）阻断。不要用组合支付或信用卡还款解释借记卡消费。发现第三笔未解释的同日同额候选，先补全证据，不能只选其中两笔。两个订单分别保留日期、商户与分类，合计 16.80，不是 33.60。金额必须连同出现次数一起相等，不能用 7.00 + 9.80 替代两条 8.40。两个订单的账本范围都查完且都无匹配时才写：
+
+```json
+{
+  "check_id":"c_set", "decision_id":"e_set", "item_id":"purchases",
+  "record_ids":["syn-bank-a","syn-bank-b","syn-order-a","syn-order-b"],
+  "order_record_ids":["syn-order-a","syn-order-b"],
+  "checked_at":"2026-10-12T14:00:00+08:00",
+  "scope":"合成账户和相邻记账日全部结果页，两个订单均核实无匹配", "result":"not_found"
+}
+```
+
+`record_ids` 绑定全套证据，`order_record_ids` 只列本次实际核实未入账的平台订单。首次签发不得只查其中一笔。若首次核对已有匹配或无法确认范围，不要把整组写成 `not_found`；改用能逐笔证明的 `existing` 等表达，不能证明则待核。若**本组已签发并完成可信回读**，部分落账时保持原事件、资金项、订单及全套证据不变，只在新核对的 `order_record_ids` 列出可重试的 `absent` 订单；核实 `omitted_active` 和原外部标识，决不能通过删掉已入账成员来补发。
+
+**3. 按资产整体核对的基金收益**。确认用户实际采用该政策、产品与现有资产账户的映射、审核期间和账本范围。核实本条不是普通现金收入、提现、申赎、退款、分红或手续费。保留独立流水、准确的原始收益字段及规则摘要；不因金额小或出现「收益」就免记。每条一事件一项（所在事件不得同时声明 `settlement`、`fund_internal` 或事件级 `pending`）：
+
+```json
+{
+  "item_id":"yield1", "kind":"reconciliation_only", "refs":["r5"], "primary":"r5",
+  "amount_from":"r5.amount", "asset_account_id":"101", "policy":"aggregate_fund_income",
+  "basis":{"field":"item_raw","equals":"合成基金收益发放","semantic":"fund_income"}
+}
+```
+
+0.2.1 首版仅支持支付宝（`alipay`）的这一类证据：方向 `neutral`、`direction_raw` 为空或 `不计收支`、状态 `交易成功`、分类 `投资理财`；`method_raw` 与 `counterparty_raw` 去首尾空白后须相等且限于受支持钱包产品（`余额宝`/`零钱通`/`理财通`）或具体 `*基金`（名称长度 > 2）；`item_raw` 须与 `basis.equals` 精确相等并由产品名、可选连字符/破折号/空格及收益动作（`收益发放`/`收益到账`/`收益入账`/`收益`）构成，明确禁止含 `分红` 等受禁词（硬错误 `reconciliation_event_conflict`），且须有独立流水号。缺失或有冲突时不能用这个例子代填。`basis.equals` 逐字取原值，不套用示例文本。按实际审核时间填写 `checked_at`，不能早于这笔收益。完成整体资产审核后，快照中对应的核对项为：
+
+```json
+{
+  "check_id":"c_yield1", "decision_id":"e_yield1", "item_id":"yield1",
+  "record_ids":["syn-yield-1"], "checked_at":"2026-10-12T14:00:00+08:00",
+  "scope":"合成基金十月上旬收益已按该资产整体对账政策审核，不逐笔入账",
+  "result":"asset_reviewed", "asset_account_id":"101", "policy":"aggregate_fund_income"
+}
+```
+
+`asset_reviewed` 不是 `matched`，也不是查询不到就填的 `not_found`。规则文件、账户、审核或原始依据不全时保留待核。若用户按笔记录收益，仍走合法的 `new` + `fund_income` 收入路径。核对类不会出现在交易清单或签发历史里；从本地审核报告核查逐项依据、已选笔数及分币种金额。
+
+**换版操作**：保留旧分片、历史及已签发标识；只在有权限时另建完整决定修订和核对快照，更新全部分片的 `ledger_digest` 及实际规则绑定。先严格 dry-run；需要定位根因时使用部分 dry-run 排查，不要把 `partial` 当作严格通过。核对原始记录覆盖、未决闭包、逐订单输出与仅对账金额，不能从目标笔数倒推决定。
 
 ### 信用消费还款分摊（`settlement.allocations`）
 
@@ -160,13 +220,13 @@ uv run --offline --no-sync table2firefly history-readback --history private\hist
 ### 基金内部双腿证明（`fund_internal`）
 
 - 仅有一条非零 `neutral` 记录、名称/状态词、`basis.semantic: "fund_internal"` 或自由说明，**不能**把基金内部活动变成划转或排除；没有事件级配对证明时保持 `fund_internal_unproven`（`fact_unconfirmed`）。
-- 事件可选键 `fund_internal` 精确为 `{item_id, from, to}`；`from`/`to` 精确为 `{ref, amount_from}`，且 `amount_from` 必须引用对应 `ref` 自己的金额字段。`item_id` 指向同事件 `new` 或 `net` 项，其 `transaction.type` 必须为 `transfer`，`amount_from` 必须引用 `from` 腿；该资金项必须恰好输出一笔资产→资产 `transfer`，金额/币种与两条腿一致，Firefly 侧两个资产账户 ID 必须不同。若主腿方向为 `neutral/unknown`，仍须按 `movement` 的受限 `basis` 规则证明出账方向。
+- 事件可选键 `fund_internal` 精确为 `{item_id, from, to}`；`from`/`to` 精确为 `{ref, amount_from}`，且 `amount_from` 必须引用对应 `ref` 自己的金额字段。`item_id` 指向同事件 `new` 或 `net` 项，其 `transaction.type` 必须为 `transfer`，`amount_from` 必须引用 `from` 腿；该资金项必须恰好输出一笔资产→资产 `transfer`，金额/币种与两条腿一致，Firefly 侧两个资产账户 ID 必须不同。`settlement.validate_settlements` 要求 `from` 腿记录本身具有明确的 `direction == "out"`（`to` 腿明确 `in`）；`basis` 仅证明基金内部语义，不会覆盖 `from` 腿的 `neutral`/`unknown` 方向（否则仍以 `fund_internal_direction_unproven` 待核）。
 - `from` 与 `to` 必须是该资金项 `refs` 内两条不同来源记录，方向分别明确为 `out`、`in`，各自有可解析的正金额，金额、币种和同一上海日期精确相等，且不能共享同一个非空 `record_id`。缺字段、方向/日期或金额不可解析为待核（如 `fund_internal_unproven`、`fund_internal_direction_unproven`、`fund_internal_date_unproven`）；金额/币种/日期不等、方向错误、同记录自证、非资产或同资产账户是硬错误 `fund_internal_leg_mismatch` / `fund_internal_scope_invalid` / `fund_internal_role_invalid`。声明了证明但没有输出交易是 `fund_internal_unproven` 待核；零输出项仍按 `no_movement`/`net`/`write_off` 规则证明。
 - 规划和 `settlement.validate_settlements` 在所有逐事件证明、核对与 Firefly 可表示性之后合并这些语义；硬矛盾不可用 `--partial` 放行，待核按普通组件闭包处理。详见[结算与基金证明](settlement.md)。
 
 ### `/2` 账本核对项 `checks`
 
-`checks` 是每项 `new/net/withdrawal/existing` 的绑定事实，不是第二条证据。基础键恰为 `check_id, decision_id, item_id, record_ids, checked_at, scope, result`；`check_id` 全局唯一，`(decision_id,item_id)` 唯一，`record_ids` 非空唯一，`checked_at` 带时区偏移，`scope` 非空不超过 2000 字符。`result` 为 `not_found`（新记/净额/提现）或 `matched`（已入账；另需 `group_id` 和非空 `journals`）：
+`checks` 是每项 `new/net/withdrawal/existing/equivalent_set/reconciliation_only` 的绑定事实，不是第二条证据。基础键恰为 `check_id, decision_id, item_id, record_ids, checked_at, scope, result`；`check_id` 全局唯一，`(decision_id,item_id)` 唯一，`record_ids` 非空唯一，`checked_at` 带时区偏移，`scope` 非空不超过 2000 字符。`result` 为 `not_found`（新记/净额/提现，等价集合还需 `order_record_ids`）、`asset_reviewed`（仅对账收益，另需 `asset_account_id, policy`）或 `matched`（已入账；另需 `group_id` 和非空 `journals`）：
 
 ```json
 {
@@ -237,7 +297,7 @@ uv run --offline --no-sync table2firefly history-readback --history private\hist
 - 同标识已 `active` → `history_item_active` 5（仅当同一 `t2f2` 共享证据组存在可重试兄弟输出时，active 输出可作为 `omitted_active` 只读省略）；
 - 同标识已 `issued` / `frozen` / 待确认 absent 质量 → 回读冻结（`readback_frozen`，原因码如 `history_issued`、`history_unknown`、`history_conflict_readback`、`history_incomplete_readback`、`history_expired_readback`、`history_overlap_candidate`，以实际返回为准）；
 - 同锚未采用 `t2f2` 标识、重复占用证据 `record_ids` → `history_conflict` / `history_record_overlap` 5；
-- 粗指纹重叠但标识不同的强候选 → `history_overlap_candidate`，保守暂缓并置 `readback_frozen`，不自动去重、不自动放行，需「衡」核对实际账本是否同一交易；即使它和规划强候选叠加也不会被漏放。
+- 与历史项粗指纹重叠但标识不同的强候选 → `history_overlap_candidate`，保守暂缓并置 `readback_frozen`，不自动去重、不自动放行，需「衡」核对实际账本是否同一交易；即使它和规划强候选叠加也不会被漏放。
 - 来源证据指纹及零输出预检：换源文件、改账户映射、用 `write_off/no_movement/pending` 或零输出的 `net=0`/被 opposite 取消的 `new`/空计划去触碰历史已存在项的锚点或证据记录，返回硬错误 `history_conflict`/`history_record_overlap`；`existing` 项由账本核对处理，不重复纳入历史预检。
 
 ### 增量回读、部分成功和重试
@@ -327,7 +387,7 @@ uv run --offline --no-sync table2firefly history-readback --history private\hist
 }
 ```
 
-核对项覆盖 `r1,r2,r3` 并 `result: "not_found"`。输出主笔到账 99.00 与手续费 1.00 两笔独立导入行，标识为 `t2f2_...`，part 为 `main`/`fee`：主笔是资产 `101`→资产 `102` 的 `transfer`（金额 99.00，保留主描述/分类/标签/预算），手续费是资产 `101`→费用对方 `201` 的独立 `withdrawal`（金额 1.00，使用独立 `fee_description`/`fee_category_id`，预算为空、备注为空、外币为空，标签继承主交易）。`fee_destination` 不能等于主 `source`，主交易为 `transfer` 时也不能等于主 `destination`；缺失为 `account_unmapped` 6，非法为 `fee_destination_invalid` 5；`fee_destination` 必须是真实费用账户，资产账户会被 Firefly 角色校验拒绝。未提供 `fee_description` 时取手续费证据的 `item_raw`（如 `提现手续费`），取不到则 `fee_description_unproven` 6；`fee_category_id` 必须是已有分类 ID 或空。不能只导出 99.00、把 1.00 藏进备注、从扣款减到账反推费用、把费用写成 `context` 或把手续费并入主资产的转入方。若没有 `fees` 且扣款 100.00 与到账 99.00 不等，报 `fee_not_declared` 6（`fact_unconfirmed`），不是推定费用。
+核对项覆盖 `r1,r2,r3` 并 `result: "not_found"`。输出主笔到账 99.00 与手续费 1.00 两笔独立导入行，标识为 `t2f2_...`，part 为 `main`/`fee`：主笔是资产 `101`→资产 `102` 的 `transfer`（金额 99.00，保留主描述/分类/标签/预算），手续费是资产 `101`→费用对方 `201` 的独立 `withdrawal`（金额 1.00，使用独立 `fee_description`/`fee_category_id`，预算为空、备注为空、外币为空，标签继承主交易）。`fee_destination` 不能等于主 `source`，主交易为 `transfer` 时也不能等于主 `destination`；缺失为 `account_unmapped` 6，非法为 `fee_destination_invalid` 5；`fee_destination` 必须是真实费用账户，资产账户会被 Firefly 角色校验拒绝。未提供 `fee_description` 时取手续费证据的 `item_raw`（如 `提现手续费`），取不到则 `fee_description_unproven` 6；`fee_category_id` 必须是已有分类 ID 或空。不能只导出 99.00、把 1.00 藏进备注、从扣款减到账反推费用、把费用当作无关背景记录省略或把手续费并入主资产的转入方。若没有 `fees` 且扣款 100.00 与到账 99.00 不等，报 `fee_not_declared` 6（`fact_unconfirmed`），不是推定费用。
 
 ### 示例 C：既有 60.00 + 新记 40.00 = 总额 100.00（`write_off`）
 
@@ -452,7 +512,7 @@ uv run --offline --no-sync table2firefly history-readback --history private\hist
 
 ### 示例 H：基金内部双腿证明（`fund_internal`）
 
-`r_out` 为明确 `out` 的基金转出记录、`r_in` 为明确 `in` 的同一上海日期转入记录；两者金额、币种相等且是不同记录（`record_id` 不同）。资金项 `transaction.type` 必须为资产到资产的 `transfer`，`amount_from` 引用 `from` 腿；若主腿方向为 `neutral/unknown`，还需受限 `basis` 证明出账方向。只有事件级 `fund_internal` 两条腿同时成立时，非零内部划转才可导出：
+`r_out` 为明确 `out` 的基金转出记录、`r_in` 为明确 `in` 的同一上海日期转入记录；两者金额、币种相等且是不同记录（`record_id` 不同）。资金项 `transaction.type` 必须为资产到资产的 `transfer`，`amount_from` 引用 `from` 腿；`from` 腿记录本身必须明确 `direction == "out"`，可选 `basis` 仅证明基金内部语义、不能覆盖 `neutral`/`unknown` 方向。只有事件级 `fund_internal` 两条腿同时成立时，非零内部划转才可导出：
 
 ```json
 {

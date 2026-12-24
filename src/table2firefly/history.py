@@ -56,6 +56,7 @@ _LOCK_TIMEOUT_SECONDS = 30.0
 _LOCK_POLL_SECONDS = 0.01
 
 _HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_ORDER_PART_RE = re.compile(r"^order_[0-9a-f]{64}$")
 _EXTERNAL_ID_RE = re.compile(r"^t2f[12]_[0-9a-f]{64}$")
 _ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})$")
 _SAFE_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -230,6 +231,14 @@ def _require_hex(
     if not isinstance(value, str) or _HEX64_RE.fullmatch(value) is None:
         raise Problem(code, exit_code, field=field)
     return value
+
+
+def _is_order_prefix_part(part: object) -> bool:
+    return isinstance(part, str) and part.startswith("order_")
+
+
+def _is_valid_order_part(part: object) -> bool:
+    return isinstance(part, str) and _ORDER_PART_RE.fullmatch(part) is not None
 
 
 def _parse_instant(
@@ -1445,6 +1454,91 @@ def _same_evidence_group(left: Mapping[str, Any], right: Mapping[str, Any]) -> b
     return left_group == _evidence_group(right)
 
 
+def _evidence_groups(
+    items: Sequence[Mapping[str, Any]],
+) -> dict[tuple[str, str, str], list[Mapping[str, Any]]]:
+    groups: dict[tuple[str, str, str], list[Mapping[str, Any]]] = {}
+    for item in items:
+        group = _evidence_group(item)
+        if group is not None:
+            groups.setdefault(group, []).append(item)
+    return groups
+
+
+def _equivalent_groups(
+    groups: Mapping[tuple[str, str, str], Sequence[Mapping[str, Any]]],
+) -> dict[tuple[str, str, str], list[Mapping[str, Any]]]:
+    return {
+        key: list(members)
+        for key, members in groups.items()
+        if any(_is_valid_order_part(member.get("part", "")) for member in members)
+    }
+
+
+def _equivalent_pair_key(member: Mapping[str, Any]) -> tuple[str, str]:
+    return (str(member.get("item_id", "")), str(member.get("anchor_record_id", "")))
+
+
+def _validate_new_order_parts(items: Sequence[Mapping[str, Any]]) -> None:
+    for item in items:
+        part = item.get("part", "")
+        if _is_order_prefix_part(part) and not _is_valid_order_part(part):
+            raise Problem("history_item_invalid", 5, field="part")
+
+
+def _equivalent_members_error(members: Sequence[Mapping[str, Any]]) -> str | None:
+    if any(not _is_valid_order_part(member.get("part", "")) for member in members):
+        return "part"
+    first = members[0]
+    base_records = list(first.get("record_ids", []))
+    base_evidence = list(first.get("evidence_fingerprints", []))
+    if any(list(member.get("record_ids", [])) != base_records for member in members[1:]):
+        return "record_ids"
+    if any(
+        list(member.get("evidence_fingerprints", [])) != base_evidence for member in members[1:]
+    ):
+        return "evidence_fingerprints"
+    return None
+
+
+def _check_equivalent_issue_set(
+    items_state: Mapping[str, Mapping[str, Any]],
+    items: Sequence[Mapping[str, Any]],
+) -> list[tuple[str, int, str]]:
+    """Strict 0.2.1 equivalent_set rules for newly issued items."""
+    errors: list[tuple[str, int, str]] = []
+    state_groups = _evidence_groups(list(items_state.values()))
+    issue_groups = _evidence_groups(items)
+    equivalent_state = _equivalent_groups(state_groups)
+    state_by_pair: dict[tuple[str, str], tuple[str, str, str]] = {
+        _equivalent_pair_key(members[0]): key for key, members in equivalent_state.items()
+    }
+    for key in sorted(issue_groups):
+        members = issue_groups[key]
+        state_members = state_groups.get(key, [])
+        pair = _equivalent_pair_key(members[0])
+        state_key = state_by_pair.get(pair)
+        if state_key is not None and state_key != key:
+            # Reorganising an equivalent set under a new decision id is forbidden.
+            errors.append(("history_identity_conflict", 5, "decision_id"))
+            continue
+        equivalent = any(
+            _is_valid_order_part(member.get("part", "")) for member in (*state_members, *members)
+        )
+        if not equivalent:
+            continue
+        all_members = [*state_members, *members]
+        error_field = _equivalent_members_error(all_members)
+        if error_field is not None:
+            errors.append(("history_identity_conflict", 5, error_field))
+            continue
+        if state_members:
+            original_ids = {str(member.get("external_id", "")) for member in state_members}
+            if any(member.get("external_id", "") not in original_ids for member in members):
+                errors.append(("history_identity_conflict", 5, "external_id"))
+    return errors
+
+
 def _record_owner(
     items_state: Mapping[str, Mapping[str, Any]],
     record_id: str,
@@ -1471,8 +1565,11 @@ def _check_issue_set(
     items: Sequence[Mapping[str, Any]],
     *,
     recorded_at: str,
+    enforce_equivalent: bool = False,
 ) -> list[tuple[str, int, str]]:
     errors: list[tuple[str, int, str]] = []
+    if enforce_equivalent:
+        errors.extend(_check_equivalent_issue_set(items_state, items))
     for item in items:
         external_id = item["external_id"]
         try:
@@ -2024,6 +2121,34 @@ def load_state_at(
     raise Problem("history_digest_mismatch", 4, field="expect_history")
 
 
+def issued_revision_at(
+    root: str | os.PathLike[str],
+    ledger_namespace: str,
+    parent_digest: str,
+    batch_id: str,
+) -> str | None:
+    """Read-only: find a revision issued directly on ``parent_digest`` for ``batch_id``."""
+    namespace = _validate_namespace(ledger_namespace)
+    parent = _require_hex(
+        parent_digest,
+        field="parent_digest",
+        code="history_digest_mismatch",
+        exit_code=4,
+    )
+    batch = _require_hex(batch_id, field="batch_id", code="history_invalid", exit_code=2)
+    root_path = _existing_root(root)
+    chain = _load_chain(root_path, namespace)
+    _state_from_chain(chain, namespace)
+    for record in chain:
+        if (
+            record["kind"] == "issue"
+            and record["parent_history_digest"] == parent
+            and record["batch_id"] == batch
+        ):
+            return str(record["revision_id"])
+    return None
+
+
 def rebuild_index(
     root: str | os.PathLike[str],
     ledger_namespace: str,
@@ -2098,11 +2223,13 @@ def record_export(
             )
         if expect != state.history_digest:
             raise Problem("history_baseline_mismatch", 4, field="expect_history")
+        _validate_new_order_parts(normalized_items)
         errors = _check_issue_set(
             state.items,
             namespace,
             normalized_items,
             recorded_at=recorded,
+            enforce_equivalent=True,
         )
         if errors:
             code, exit_code, field = errors[0]
@@ -2247,6 +2374,7 @@ def _normalize_planned(
         "item_id",
         "anchor_record_id",
         "kind",
+        "evidence_fingerprints",
     }
     for raw in planned_new:
         if not isinstance(raw, Mapping):
@@ -2271,6 +2399,8 @@ def _normalize_planned(
             kind_raw = raw.get("kind", "")
             if not isinstance(kind_raw, str):
                 _planned_fail("history_invalid", event_id, "kind")
+            if "evidence_fingerprints" in raw and kind_raw != "reconciliation_only":
+                _planned_fail("history_invalid", event_id, "evidence_fingerprints")
             try:
                 covered_records = _normalize_record_ids(
                     raw.get("record_ids"),
@@ -2279,9 +2409,21 @@ def _normalize_planned(
                 )
             except Problem:
                 _planned_fail("history_invalid", event_id, "record_ids")
+            try:
+                entry_fingerprints = _normalize_evidence_fingerprints(
+                    raw.get("evidence_fingerprints"),
+                    code="history_invalid",
+                    exit_code=5,
+                )
+            except Problem:
+                _planned_fail("history_invalid", event_id, "evidence_fingerprints")
             if kind_raw == "existing":
                 continue
-            group = (event_id, item_raw, anchor_raw) if item_raw and anchor_raw else None
+            group = (
+                (event_id, item_raw, anchor_raw)
+                if item_raw and anchor_raw and kind_raw != "reconciliation_only"
+                else None
+            )
             evidence_only_out.append(
                 {
                     "event_id": event_id,
@@ -2289,6 +2431,7 @@ def _normalize_planned(
                     "anchor_record_id": anchor_raw,
                     "kind": kind_raw,
                     "record_ids": covered_records,
+                    "evidence_fingerprints": entry_fingerprints,
                     "group": group,
                 }
             )
@@ -2307,6 +2450,8 @@ def _normalize_planned(
             _planned_fail("history_invalid", event_id, "part")
         part = part_raw
         if part and not _valid_token(part):
+            _planned_fail("history_invalid", event_id, "part")
+        if _is_order_prefix_part(part) and not _is_valid_order_part(part):
             _planned_fail("history_invalid", event_id, "part")
         external_id = raw["external_id"]
         if not isinstance(external_id, str) or _EXTERNAL_ID_RE.fullmatch(external_id) is None:
@@ -2524,12 +2669,57 @@ def _state_from_snapshot(data: Mapping[str, Any]) -> HistoryState:
     )
 
 
+def _check_planned_equivalent_sets(
+    groups: Mapping[tuple[str, str, str], Sequence[Mapping[str, Any]]],
+    state: HistoryState,
+) -> None:
+    state_groups = _evidence_groups(list(state.items.values()))
+    equivalent_state = _equivalent_groups(state_groups)
+    state_by_pair = {
+        _equivalent_pair_key(members[0]): key for key, members in equivalent_state.items()
+    }
+    for key in sorted(groups):
+        members = groups[key]
+        if not any(_is_order_prefix_part(member.get("part", "")) for member in members):
+            continue
+        error_field = _equivalent_members_error(members)
+        if error_field is not None:
+            _planned_fail("history_identity_conflict", members[0]["event_id"], error_field)
+    for key in sorted(groups):
+        members = groups[key]
+        state_members = state_groups.get(key, [])
+        state_key = state_by_pair.get(_equivalent_pair_key(members[0]))
+        if state_key is not None and state_key != key:
+            _planned_fail("history_identity_conflict", members[0]["event_id"], "decision_id")
+        planned_equivalent = any(
+            _is_order_prefix_part(member.get("part", "")) for member in members
+        )
+        state_equivalent = any(
+            _is_valid_order_part(member.get("part", "")) for member in state_members
+        )
+        if not (planned_equivalent or state_equivalent):
+            continue
+        all_members: list[Mapping[str, Any]] = [*state_members, *members]
+        error_field = _equivalent_members_error(all_members)
+        if error_field is not None:
+            _planned_fail("history_identity_conflict", members[0]["event_id"], error_field)
+        if state_members:
+            original_ids = {str(member.get("external_id", "")) for member in state_members}
+            for member in members:
+                if member["external_id"] not in original_ids:
+                    _planned_fail("history_identity_conflict", member["event_id"], "external_id")
+            if original_ids - {member["external_id"] for member in members}:
+                _planned_fail("history_identity_conflict", members[0]["event_id"], "external_id")
+
+
 def _preflight_core(
     history: object,
     ledger: Mapping[str, Any],
     planned_new: object,
     *,
     allow_active_exclusion: bool,
+    legacy_candidates: bool = False,
+    direct_preflight: bool = False,
 ) -> dict[str, Any]:
     if not isinstance(ledger, Mapping):
         raise Problem("history_invalid", 5, field="ledger")
@@ -2569,6 +2759,8 @@ def _preflight_core(
         group = _evidence_group(item)
         if group is not None:
             groups.setdefault(group, []).append(item)
+    _check_planned_equivalent_sets(groups, state)
+    equivalent_state_keys = set(_equivalent_groups(_evidence_groups(list(state.items.values()))))
     dispositions: dict[str, str] = {}
     active_entries: list[dict[str, Any]] = []
     for item in planned:
@@ -2650,8 +2842,9 @@ def _preflight_core(
                 for sibling in groups.get(group, [])
                 if sibling["external_id"] != external_id
             ]
+            allowed_siblings = {"retry"} if group in equivalent_state_keys else {"new", "retry"}
             if any(
-                dispositions.get(sibling["external_id"]) in {"new", "retry"} for sibling in siblings
+                dispositions.get(sibling["external_id"]) in allowed_siblings for sibling in siblings
             ):
                 can_exclude = True
         if not can_exclude:
@@ -2679,13 +2872,14 @@ def _preflight_core(
         group = entry["group"]
         anchor = entry["anchor_record_id"]
         if anchor:
-            anchor_taken = any(
-                state.items[other].get("anchor_record_id") == anchor
-                and not (group is not None and _evidence_group(state.items[other]) == group)
-                for other in sorted(state.items)
-            )
-            if anchor_taken:
-                _planned_fail("history_conflict", event_id, "anchor_record_id")
+            for other in sorted(state.items):
+                other_item = state.items[other]
+                if group is not None and _evidence_group(other_item) == group:
+                    continue
+                if other_item.get("anchor_record_id") == anchor or anchor in other_item.get(
+                    "evidence_record_ids", []
+                ):
+                    _planned_fail("history_conflict", event_id, "anchor_record_id")
         for record_id in entry["record_ids"]:
             if _record_owner(state.items, record_id, exclude_group=group) is not None:
                 _planned_fail("history_conflict", event_id, "record_ids")
@@ -2693,35 +2887,62 @@ def _preflight_core(
             if prior is not None and (group is None or prior[1] != group):
                 _planned_fail("history_conflict", event_id, "record_ids")
             planned_records[record_id] = (f"evidence:{event_id}", group)
-    candidate_pairs = _candidate_pairs(state.items, planned)
-    for pair in candidate_pairs:
-        for external_id in pair["external_ids"]:
+        entry_fingerprints = set(entry.get("evidence_fingerprints", []))
+        if entry_fingerprints and any(
+            entry_fingerprints & set(state.items[other].get("evidence_fingerprints", []))
+            for other in state.items
+        ):
+            add_pending(event_id, "history_overlap_candidate")
+    batch_pairs: set[tuple[str, str]] = set()
+    for pair in _candidate_pairs(state.items, planned):
+        left, right = pair["external_ids"]
+        pure_batch = left not in state.items and right not in state.items
+        if pure_batch:
+            if legacy_candidates:
+                code = "history_overlap_candidate"
+            elif direct_preflight:
+                code = "strong_overlap_candidate"
+            else:
+                batch_pairs.add((left, right) if left <= right else (right, left))
+                continue
+        else:
+            code = "history_overlap_candidate"
+        for external_id in (left, right):
             if external_id in planned_by_external:
                 for event_id in planned_event_ids.get(external_id, []):
-                    add_pending(event_id, "history_overlap_candidate")
-    return {
+                    add_pending(event_id, code)
+    result: dict[str, Any] = {
         "pending": {event_id: sorted(codes) for event_id, codes in sorted(pending.items())},
         "exclude_external_ids": sorted(excluded),
         "excluded": {external_id: excluded[external_id] for external_id in sorted(excluded)},
     }
+    if batch_pairs:
+        result["batch_pairs"] = [list(pair) for pair in sorted(batch_pairs)]
+    return result
 
 
 def preflight(
     history: object,
     ledger: Mapping[str, Any],
     planned_new: object,
+    *,
+    _legacy_candidates: bool = False,
 ) -> dict[str, list[str]]:
     """Read-only check of planned new items against loaded history state.
 
     Returns event_id -> sorted pending codes for unresolved readback states.
     Hard conflicts raise ``Problem`` (5); malformed state raises ``Problem``.
     ``history=None`` reports ``history_uninitialized`` for every planned event.
+    Pure-batch candidate pairs use ``strong_overlap_candidate``; legacy replay
+    restores ``history_overlap_candidate``.
     """
     result = _preflight_core(
         history,
         ledger,
         planned_new,
         allow_active_exclusion=False,
+        legacy_candidates=_legacy_candidates,
+        direct_preflight=True,
     )
     return result["pending"]
 
@@ -2730,18 +2951,24 @@ def preflight_plan(
     history: object,
     ledger: Mapping[str, Any],
     planned_new: object,
+    *,
+    _legacy_candidates: bool = False,
 ) -> dict[str, Any]:
     """Part-aware preflight returning pending codes and read-only exclusions.
 
     Active outputs of a multi-output t2f2 item group are excluded only when a
     sibling output in the same event/item/anchor group is new or a confirmed
-    absent retry; all other active conflicts remain hard errors.
+    absent retry; equivalent_set groups require a trusted absent retry and the
+    complete original group in the plan.  Pure-batch candidate pairs are
+    reported separately as ``batch_pairs`` instead of pending codes.
     """
     return _preflight_core(
         history,
         ledger,
         planned_new,
         allow_active_exclusion=True,
+        legacy_candidates=_legacy_candidates,
+        direct_preflight=False,
     )
 
 

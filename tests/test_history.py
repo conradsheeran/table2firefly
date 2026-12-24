@@ -1968,3 +1968,632 @@ def test_evidence_only_and_zero_output_historical_preflight(tmp_path: Path) -> N
         "exclude_external_ids": [],
         "excluded": {},
     }
+
+
+# ---------------------------------------------------------------------------
+# 0.2.1 hardening: batch pair separation, equivalent_set, reconciliation_only
+# ---------------------------------------------------------------------------
+
+_ORDER_A = "order_" + "1" * 64
+_ORDER_B = "order_" + "2" * 64
+_ORDER_C = "order_" + "3" * 64
+_FP_A = "a" * 64
+_FP_B = "b" * 64
+
+
+def _planned(
+    event_id: str,
+    anchor: str,
+    tx: dict[str, Any],
+    *,
+    record_ids: list[str] | None = None,
+    item_id: str = "",
+    part: str = "",
+    evidence_fingerprints: list[str] | None = None,
+) -> dict[str, Any]:
+    return {
+        "event_id": event_id,
+        "item_id": item_id,
+        "part": part,
+        "external_id": tx["external_id"],
+        "anchor_record_id": anchor,
+        "record_ids": record_ids or [f"rec-{anchor}"],
+        "evidence_fingerprints": evidence_fingerprints or [],
+        "transaction": tx,
+    }
+
+
+def _equiv_inputs() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, Any]]:
+    anchor = "anchor-eq"
+    item_id = "item-eq"
+    event_id = "event-eq"
+    records = ["rec-bank", "rec-order-1", "rec-order-2"]
+    tx_a = _tx(
+        decision_id=event_id,
+        anchor=anchor,
+        item_id=item_id,
+        part=_ORDER_A,
+        record_ids=records,
+        amount="10.00",
+        description="Equivalent order A",
+    )
+    tx_b = _tx(
+        decision_id=event_id,
+        anchor=anchor,
+        item_id=item_id,
+        part=_ORDER_B,
+        record_ids=records,
+        amount="20.00",
+        description="Equivalent order B",
+    )
+    item_a = _item(
+        tx_a, anchor=anchor, item_id=item_id, part=_ORDER_A, evidence_fingerprints=[_FP_A]
+    )
+    item_b = _item(
+        tx_b, anchor=anchor, item_id=item_id, part=_ORDER_B, evidence_fingerprints=[_FP_A]
+    )
+    plan_a = _planned(
+        event_id,
+        anchor,
+        tx_a,
+        record_ids=records,
+        item_id=item_id,
+        part=_ORDER_A,
+        evidence_fingerprints=[_FP_A],
+    )
+    plan_b = _planned(
+        event_id,
+        anchor,
+        tx_b,
+        record_ids=records,
+        item_id=item_id,
+        part=_ORDER_B,
+        evidence_fingerprints=[_FP_A],
+    )
+    return item_a, item_b, plan_a, plan_b
+
+
+def test_021_preflight_batch_pairs_and_legacy_candidates(tmp_path: Path) -> None:
+    ledger = {"ledger_namespace": NS}
+    state = _init(tmp_path / "empty")
+    tx_a = _tx(anchor="anchor-ca", record_ids=["rec-ca"], decision_id="e-same")
+    tx_b = _tx(anchor="anchor-cb", record_ids=["rec-cb"], decision_id="e-same")
+    plan_a = _planned("e-same", "anchor-ca", tx_a, record_ids=["rec-ca"])
+    plan_b = _planned("e-same", "anchor-cb", tx_b, record_ids=["rec-cb"])
+    pair = sorted([tx_a["external_id"], tx_b["external_id"]])
+
+    result = history.preflight_plan(state, ledger, [plan_a, plan_b])
+    assert result == {
+        "pending": {},
+        "exclude_external_ids": [],
+        "excluded": {},
+        "batch_pairs": [pair],
+    }
+    # Direct codes-only API keeps blocking, with the planning candidate code.
+    assert history.preflight(state, ledger, [plan_a, plan_b]) == {
+        "e-same": ["strong_overlap_candidate"]
+    }
+    # Legacy replay restores old classification and emits no batch_pairs key.
+    legacy = history.preflight_plan(state, ledger, [plan_a, plan_b], _legacy_candidates=True)
+    assert legacy["pending"] == {"e-same": ["history_overlap_candidate"]}
+    assert "batch_pairs" not in legacy
+
+    # One side with real history keeps original historical protection.
+    issued = _export(tmp_path / "empty", state, [_item(tx_a, anchor="anchor-ca")])
+    result_hist = history.preflight_plan(issued.state, ledger, [plan_b])
+    assert result_hist["pending"] == {"e-same": ["history_overlap_candidate"]}
+    assert "batch_pairs" not in result_hist
+
+    # Retry plus new candidate: retry makes the pair historical, not pure batch.
+    root = tmp_path / "retry"
+    state_r = _init(root)
+    tx_r = _tx(anchor="anchor-ra", record_ids=["rec-ra"], decision_id="e-retry")
+    item_r = _item(tx_r, anchor="anchor-ra")
+    issued_r = _export(root, state_r, [item_r])
+    absent_r = _read(
+        root,
+        issued_r.state,
+        _readback(
+            observed_at=T2, items=[{"external_id": item_r["external_id"], "status": "absent"}]
+        ),
+        recorded_at=T2,
+    )
+    tx_new = _tx(anchor="anchor-rb", record_ids=["rec-rb"], decision_id="e-new")
+    result_retry = history.preflight_plan(
+        absent_r.state,
+        ledger,
+        [
+            _planned("e-retry", "anchor-ra", tx_r, record_ids=["rec-ra"]),
+            _planned("e-new", "anchor-rb", tx_new, record_ids=["rec-rb"]),
+        ],
+    )
+    assert result_retry["pending"] == {
+        "e-new": ["history_overlap_candidate"],
+        "e-retry": ["history_overlap_candidate"],
+    }
+    assert "batch_pairs" not in result_retry
+
+
+def test_021_equivalent_set_immutability_and_partial_retry(tmp_path: Path) -> None:
+    ledger = {"ledger_namespace": NS}
+    item_a, item_b, plan_a, plan_b = _equiv_inputs()
+    tx_a = _tx(
+        decision_id="event-eq",
+        anchor="anchor-eq",
+        item_id="item-eq",
+        part=_ORDER_A,
+        external_id=item_a["external_id"],
+        record_ids=["rec-bank", "rec-order-1", "rec-order-2"],
+        amount="10.00",
+        description="Equivalent order A",
+    )
+    root = tmp_path / "eq"
+    state = _init(root)
+    assert history.preflight_plan(state, ledger, [plan_a, plan_b]) == {
+        "pending": {},
+        "exclude_external_ids": [],
+        "excluded": {},
+    }
+    issued = _export(root, state, [item_a, item_b])
+    assert issued.state.items[item_a["external_id"]]["part"] == _ORDER_A
+    assert issued.state.items[item_b["external_id"]]["part"] == _ORDER_B
+
+    # Partial posting: A active, B absent. Complete group must be planned
+    # (including active); only a trusted absent sibling may retry.
+    observed = _read(
+        root,
+        issued.state,
+        _readback(
+            observed_at=T2,
+            items=[
+                {
+                    "external_id": item_a["external_id"],
+                    "status": "active",
+                    "observed": _observed(tx_a),
+                },
+                {"external_id": item_b["external_id"], "status": "absent"},
+            ],
+        ),
+        recorded_at=T2,
+    )
+    assert history.preflight_plan(observed.state, ledger, [plan_a, plan_b]) == {
+        "pending": {},
+        "exclude_external_ids": [item_a["external_id"]],
+        "excluded": {
+            item_a["external_id"]: {
+                "event_id": "event-eq",
+                "item_id": "item-eq",
+                "part": _ORDER_A,
+                "status": "active_read_only",
+            }
+        },
+    }
+    # Missing any original member (even active) is hard.
+    assert _problem(lambda: history.preflight_plan(observed.state, ledger, [plan_b])).exit_code == 5
+    assert _problem(lambda: history.preflight_plan(observed.state, ledger, [plan_a])).exit_code == 5
+
+    # Cannot add an unissued part to an issued equivalent set.
+    tx_c = _tx(
+        decision_id="event-eq",
+        anchor="anchor-eq",
+        item_id="item-eq",
+        part=_ORDER_C,
+        record_ids=["rec-bank", "rec-order-1", "rec-order-2"],
+        amount="30.00",
+        description="Equivalent order C",
+    )
+    item_c = _item(
+        tx_c, anchor="anchor-eq", item_id="item-eq", part=_ORDER_C, evidence_fingerprints=[_FP_A]
+    )
+    plan_c = _planned(
+        "event-eq",
+        "anchor-eq",
+        tx_c,
+        record_ids=["rec-bank", "rec-order-1", "rec-order-2"],
+        item_id="item-eq",
+        part=_ORDER_C,
+        evidence_fingerprints=[_FP_A],
+    )
+    assert (
+        _problem(
+            lambda: history.preflight_plan(observed.state, ledger, [plan_a, plan_b, plan_c])
+        ).exit_code
+        == 5
+    )
+    assert (
+        _problem(
+            lambda: _export(
+                root, observed.state, [item_c], batch="9" * 64, revision="8" * 64, recorded_at=T3
+            )
+        ).exit_code
+        == 5
+    )
+
+    # Retry subset cannot swap records, evidence fingerprints, or part.
+    swapped = _tx(
+        decision_id="event-eq",
+        anchor="anchor-eq",
+        item_id="item-eq",
+        part=_ORDER_B,
+        external_id=item_b["external_id"],
+        record_ids=["rec-bank", "rec-order-1", "rec-other"],
+        amount="20.00",
+        description="Equivalent order B",
+    )
+    swapped_item = _item(
+        swapped, anchor="anchor-eq", item_id="item-eq", part=_ORDER_B, evidence_fingerprints=[_FP_A]
+    )
+    other_fp = _item(
+        _tx(
+            decision_id="event-eq",
+            anchor="anchor-eq",
+            item_id="item-eq",
+            part=_ORDER_B,
+            external_id=item_b["external_id"],
+            record_ids=["rec-bank", "rec-order-1", "rec-order-2"],
+            amount="20.00",
+            description="Equivalent order B",
+        ),
+        anchor="anchor-eq",
+        item_id="item-eq",
+        part=_ORDER_B,
+        evidence_fingerprints=[_FP_B],
+    )
+    for bad_item in (swapped_item, other_fp):
+        assert (
+            _problem(
+                lambda bad_item=bad_item: _export(
+                    root,
+                    observed.state,
+                    [bad_item],
+                    batch="7" * 64,
+                    revision="6" * 64,
+                    recorded_at=T3,
+                )
+            ).exit_code
+            == 5
+        )
+
+    retried = _export(
+        root, observed.state, [item_b], batch="5" * 64, revision="4" * 64, recorded_at=T3
+    )
+    assert retried.state.items[item_a["external_id"]]["status"] == "active"
+    assert retried.state.items[item_b["external_id"]]["status"] == "issued"
+    assert retried.state.items[item_b["external_id"]]["retry_count"] == 1
+
+    # Active output without a trusted absent retry sibling stays hard.
+    unknown = _read(
+        root,
+        retried.state,
+        _readback(
+            observed_at=T3, items=[{"external_id": item_b["external_id"], "status": "unknown"}]
+        ),
+        recorded_at=T3,
+    )
+    assert (
+        _problem(lambda: history.preflight_plan(unknown.state, ledger, [plan_a, plan_b])).exit_code
+        == 5
+    )
+
+
+def test_021_equivalent_set_inconsistent_group_mixing_and_parts(tmp_path: Path) -> None:
+    ledger = {"ledger_namespace": NS}
+    item_a, _item_b, plan_a, plan_b = _equiv_inputs()
+    root = tmp_path / "bad-group"
+    state = _init(root)
+    records = ["rec-bank", "rec-order-1", "rec-order-2"]
+    # Same group differs in evidence fingerprints / record_ids.
+    inconsistent = _item(
+        _tx(
+            decision_id="event-eq",
+            anchor="anchor-eq",
+            item_id="item-eq",
+            part=_ORDER_B,
+            external_id=plan_b["external_id"],
+            record_ids=records,
+            amount="20.00",
+            description="Equivalent order B",
+        ),
+        anchor="anchor-eq",
+        item_id="item-eq",
+        part=_ORDER_B,
+        evidence_fingerprints=[_FP_B],
+    )
+    swapped = _item(
+        _tx(
+            decision_id="event-eq",
+            anchor="anchor-eq",
+            item_id="item-eq",
+            part=_ORDER_B,
+            external_id=plan_b["external_id"],
+            record_ids=["rec-bank", "rec-order-1"],
+            amount="20.00",
+            description="Equivalent order B",
+        ),
+        anchor="anchor-eq",
+        item_id="item-eq",
+        part=_ORDER_B,
+        evidence_fingerprints=[_FP_A],
+    )
+    for bad_item in (inconsistent, swapped):
+        assert (
+            _problem(lambda bad_item=bad_item: _export(root, state, [item_a, bad_item])).exit_code
+            == 5
+        )
+    bad_plan = dict(plan_b, evidence_fingerprints=[_FP_B])
+    assert (
+        _problem(lambda: history.preflight_plan(state, ledger, [plan_a, bad_plan])).exit_code == 5
+    )
+
+    # Malformed order_ token is rejected at new input boundaries.
+    bad_part = "order_" + "A" * 64
+    bad_tx = _tx(
+        decision_id="event-bad",
+        anchor="anchor-bad",
+        item_id="item-bad",
+        part=bad_part,
+        record_ids=["rec-bad"],
+    )
+    bad_item = _item(bad_tx, anchor="anchor-bad", item_id="item-bad", part=bad_part)
+    assert (
+        _problem(
+            lambda: _export(tmp_path / "malformed", _init(tmp_path / "malformed"), [bad_item])
+        ).exit_code
+        == 5
+    )
+    assert (
+        _problem(
+            lambda: history.preflight_plan(
+                state,
+                ledger,
+                [
+                    _planned(
+                        "event-bad",
+                        "anchor-bad",
+                        bad_tx,
+                        record_ids=["rec-bad"],
+                        item_id="item-bad",
+                        part=bad_part,
+                    )
+                ],
+            )
+        ).exit_code
+        == 5
+    )
+
+    # Mixing legacy main/fee and order_ parts in one group is blocked, both ways.
+    anchor = "anchor-mix"
+    recs = ["rec-mix"]
+    legacy_main = _item(
+        _tx(
+            decision_id="event-mix",
+            anchor=anchor,
+            item_id="item-mix",
+            part="main",
+            record_ids=recs,
+            amount="5.00",
+        ),
+        anchor=anchor,
+        item_id="item-mix",
+        part="main",
+    )
+    mix_root = tmp_path / "mix"
+    mix_issued = _export(mix_root, _init(mix_root), [legacy_main])
+    order_new = _item(
+        _tx(
+            decision_id="event-mix",
+            anchor=anchor,
+            item_id="item-mix",
+            part=_ORDER_A,
+            record_ids=recs,
+            amount="15.00",
+        ),
+        anchor=anchor,
+        item_id="item-mix",
+        part=_ORDER_A,
+        evidence_fingerprints=[_FP_A],
+    )
+    assert (
+        _problem(
+            lambda: _export(
+                mix_root,
+                mix_issued.state,
+                [order_new],
+                batch="3" * 64,
+                revision="4" * 64,
+                recorded_at=T3,
+            )
+        ).exit_code
+        == 5
+    )
+    # Existing order group cannot be extended with a plain main part.
+    eq_root = tmp_path / "eq-mix"
+    eq_issued = _export(eq_root, _init(eq_root), [item_a])
+    plain_new = _item(
+        _tx(
+            decision_id="event-eq",
+            anchor="anchor-eq",
+            item_id="item-eq",
+            part="main",
+            record_ids=records,
+            amount="40.00",
+        ),
+        anchor="anchor-eq",
+        item_id="item-eq",
+        part="main",
+    )
+    assert (
+        _problem(
+            lambda: _export(
+                eq_root,
+                eq_issued.state,
+                [plain_new],
+                batch="3" * 64,
+                revision="4" * 64,
+                recorded_at=T3,
+            )
+        ).exit_code
+        == 5
+    )
+
+
+def test_021_reconciliation_only_evidence_only_and_issued_revision_at(tmp_path: Path) -> None:
+    ledger = {"ledger_namespace": NS}
+    root = tmp_path / "rec"
+    state = _init(root)
+    tx_hist = _tx(
+        decision_id="e-hist", anchor="anchor-hist", record_ids=["rec-hist"], amount="30.50"
+    )
+    issued = _export(
+        root, state, [_item(tx_hist, anchor="anchor-hist", evidence_fingerprints=[_FP_A])]
+    )
+
+    def only(event_id: str, **extra: object) -> dict[str, Any]:
+        return {
+            "evidence_only": True,
+            "event_id": event_id,
+            "kind": "reconciliation_only",
+            "record_ids": ["rec-clean"],
+            **extra,
+        }
+
+    anchor_hit = only("e-anchor", anchor_record_id="anchor-hist", record_ids=["rec-clean-a"])
+    assert (
+        _problem(lambda: history.preflight_plan(issued.state, ledger, [anchor_hit])).field
+        == "anchor_record_id"
+    )
+    record_hit = only("e-record", anchor_record_id="rec-clean-primary", record_ids=["rec-hist"])
+    assert (
+        _problem(lambda: history.preflight_plan(issued.state, ledger, [record_hit])).field
+        == "record_ids"
+    )
+    anchor_as_record = only("e-arec", anchor_record_id="rec-hist", record_ids=["rec-clean-b"])
+    assert (
+        _problem(lambda: history.preflight_plan(issued.state, ledger, [anchor_as_record])).field
+        == "anchor_record_id"
+    )
+
+    coarse = only(
+        "e-coarse",
+        anchor_record_id="rec-clean-primary",
+        record_ids=["rec-clean-c"],
+        evidence_fingerprints=[_FP_A],
+    )
+    assert history.preflight_plan(issued.state, ledger, [coarse])["pending"] == {
+        "e-coarse": ["history_overlap_candidate"]
+    }
+    distinct = only(
+        "e-distinct",
+        anchor_record_id="rec-clean-primary",
+        record_ids=["rec-clean-d"],
+        evidence_fingerprints=[_FP_B],
+    )
+    assert history.preflight_plan(issued.state, ledger, [distinct]) == {
+        "pending": {},
+        "exclude_external_ids": [],
+        "excluded": {},
+    }
+    bad_fp = only(
+        "e-bad",
+        anchor_record_id="rec-clean-primary",
+        record_ids=["rec-clean-e"],
+        evidence_fingerprints=["bad"],
+    )
+    assert (
+        _problem(lambda: history.preflight_plan(issued.state, ledger, [bad_fp])).code
+        == "history_invalid"
+    )
+
+    # Read-only lookup of direct child issue revision; no index write/rebuild.
+    index_path = root / "namespaces" / digest(["t2f-history-ns/1", NS]) / "index.json"
+    index_path.unlink()
+    assert history.issued_revision_at(root, NS, state.history_digest, "b" * 64) == "d" * 64
+    assert not index_path.exists()
+    assert history.issued_revision_at(root, NS, state.history_digest, "f" * 64) is None
+    assert history.issued_revision_at(root, NS, issued.history_digest, "b" * 64) is None
+    assert history.issued_revision_at(root, NS, "e" * 64, "b" * 64) is None
+    assert history.issued_revision_at(root, NS, history.GENESIS_PARENT, "b" * 64) is None
+    assert (
+        _problem(
+            lambda: history.issued_revision_at(tmp_path / "missing", NS, "0" * 64, "b" * 64)
+        ).code
+        == "history_uninitialized"
+    )
+    assert (
+        _problem(lambda: history.issued_revision_at(root, NS, "not-hex", "b" * 64)).exit_code == 4
+    )
+    assert (
+        _problem(
+            lambda: history.issued_revision_at(root, NS, state.history_digest, "bad")
+        ).exit_code
+        == 2
+    )
+
+
+def test_021_old_custom_order_part_exact_replay_compatible(tmp_path: Path) -> None:
+    root = tmp_path / "old-order"
+    genesis = _init(root)
+    tx = _tx(anchor="anchor-old", item_id="i-old", part="order_old", record_ids=["rec-old"])
+    item = _item(tx, anchor="anchor-old", item_id="i-old", part="order_old")
+    normalized = history._normalize_issue_items([item], NS)
+    sealed = history._seal(
+        {
+            "schema": history.HISTORY_SCHEMA,
+            "kind": "issue",
+            "ledger_namespace": NS,
+            "sequence": 2,
+            "parent_history_digest": genesis.history_digest,
+            "recorded_at": T1,
+            "batch_id": "b" * 64,
+            "revision_id": "d" * 64,
+            "items": normalized,
+            "export_files": {},
+        }
+    )
+    assert history._publish_commit(root, NS, sealed)
+    assert history.load_state(root, NS).items[item["external_id"]]["part"] == "order_old"
+    replay = _export(root, genesis, normalized, files={})
+    assert replay.reused is True
+    assert replay.history_digest == sealed["history_digest"]
+
+
+def test_021_chain_rebuild_preserves_old_items_and_commit_bytes(tmp_path: Path) -> None:
+    root = tmp_path / "compat"
+    genesis = _init(root)
+    anchor = "anchor-w"
+    records = ["rec-w1", "rec-w2"]
+    main_tx = _tx(
+        decision_id="event-w",
+        anchor=anchor,
+        item_id="item-w",
+        part="main",
+        record_ids=records,
+        amount="30.00",
+    )
+    fee_tx = _tx(
+        decision_id="event-w",
+        anchor=anchor,
+        item_id="item-w",
+        part="fee",
+        record_ids=records,
+        amount="2.00",
+    )
+    main_item = _item(main_tx, anchor=anchor, item_id="item-w", part="main")
+    fee_item = _item(fee_tx, anchor=anchor, item_id="item-w", part="fee")
+    issued = _export(root, genesis, [main_item, fee_item])
+    manifest = (
+        root
+        / "namespaces"
+        / digest(["t2f-history-ns/1", NS])
+        / "commits"
+        / issued.history_digest
+        / "manifest.json"
+    )
+    before = manifest.read_bytes()
+    loaded = history.load_state(root, NS)
+    rebuilt = history.rebuild_index(root, NS)
+    assert loaded.history_digest == rebuilt.history_digest == issued.history_digest
+    assert manifest.read_bytes() == before
+    assert set(rebuilt.items[main_tx["external_id"]]) == set(loaded.items[main_tx["external_id"]])
+    assert "set_id" not in rebuilt.items[main_tx["external_id"]]
+    assert "equivalent_set" not in rebuilt.items[main_tx["external_id"]]

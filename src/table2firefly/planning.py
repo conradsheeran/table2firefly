@@ -16,10 +16,12 @@ from __future__ import annotations
 import copy
 import re
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal, InvalidOperation
 from typing import Any, NoReturn
+from zoneinfo import ZoneInfo
 
+from . import money_proofs, purchase_proofs, reconciliation
 from .models import (
     RECORD_COLUMNS,
     RESOLVED_DECISION_COLUMNS,
@@ -58,9 +60,26 @@ _MAX_SCOPE_TEXT = 255
 _MIN_MAIN_DATE = date(1984, 1, 1)
 _MAX_BOOK_DATE = date(2038, 1, 16)
 
-_KINDS = frozenset({"new", "existing", "net", "withdrawal", "write_off", "no_movement", "pending"})
+_KINDS = frozenset(
+    {
+        "new",
+        "existing",
+        "net",
+        "withdrawal",
+        "write_off",
+        "no_movement",
+        "pending",
+        "equivalent_set",
+        "reconciliation_only",
+    }
+)
 _NEW_LIKE_KINDS = frozenset({"new", "net", "withdrawal"})
-_CHECK_KINDS = frozenset({"new", "net", "withdrawal", "existing"})
+_STANDALONE_KINDS = frozenset({"equivalent_set", "reconciliation_only"})
+_OUTPUT_KINDS = _NEW_LIKE_KINDS | frozenset({"equivalent_set"})
+_SCAN_REF_KINDS = _NEW_LIKE_KINDS | frozenset({"pending", "equivalent_set", "reconciliation_only"})
+_CHECK_KINDS = frozenset(
+    {"new", "net", "withdrawal", "existing", "equivalent_set", "reconciliation_only"}
+)
 _EXISTING_ID_RE = _ID_RE
 
 _AMOUNT_FIELDS = ("actual_amount", "amount", "foreign_amount")
@@ -213,6 +232,18 @@ class _Item:
     external_id: str = ""
     external_ids: list[str] = field(default_factory=list)
     omitted_active: list[dict[str, str]] = field(default_factory=list)
+    independence_verified: bool = False
+    bank_refs: tuple[str, ...] = ()
+    order_refs: tuple[str, ...] = ()
+    order_parts: dict[str, str] = field(default_factory=dict)
+    set_proof: dict[str, Any] | None = None
+    set_resolved: bool = False
+    resolved_amount: str = ""
+    resolved_currency: str = ""
+    reconciliation_checked_at: str = ""
+    reconciliation_scope: str = ""
+    reconciliation_asset_account_id: str = ""
+    reconciliation_policy: str = ""
 
 
 @dataclass
@@ -678,9 +709,37 @@ def _parse_item(
             causes=causes,
         )
 
+    if kind == "equivalent_set":
+        purchase_proofs.validate_set_shape(raw)
+        set_normalized = copy.deepcopy(raw)
+        assert isinstance(set_normalized, dict)
+        return _Item(
+            item_id=item_id,
+            kind="equivalent_set",
+            refs=refs_tuple,
+            primary="",
+            normalized=set_normalized,
+            bank_refs=tuple(set_normalized["bank_refs"]),
+            order_refs=tuple(order["ref"] for order in set_normalized["orders"]),
+        )
+
+    if kind == "reconciliation_only":
+        reconciliation.validate_shape(raw)
+        recon_normalized = copy.deepcopy(raw)
+        assert isinstance(recon_normalized, dict)
+        return _Item(
+            item_id=item_id,
+            kind="reconciliation_only",
+            refs=refs_tuple,
+            primary=recon_normalized["primary"],
+            normalized=recon_normalized,
+        )
+
     allowed = base_allowed | {"primary"}
     if kind in _NEW_LIKE_KINDS:
         allowed |= {"anchor", "transaction", "basis"}
+        if kind == "new":
+            allowed |= {"independence"}
         if kind == "net":
             allowed |= {"offsets"}
         if kind == "withdrawal":
@@ -755,6 +814,16 @@ def _parse_item(
         normalized["transaction"] = tx_raw
         if basis is not None:
             normalized["basis"] = basis
+        if kind == "new" and "independence" in raw:
+            independence_raw = raw.get("independence")
+            if not isinstance(independence_raw, dict) or set(independence_raw) != {"order_ref"}:
+                _raise("invalid_independence", 5, ref=event_id, field="independence")
+            order_ref = independence_raw.get("order_ref")
+            if not _is_key(order_ref) or order_ref not in seen_refs:
+                _raise("invalid_independence", 5, ref=event_id, field="independence")
+            if primary != anchor or primary != order_ref:
+                _raise("invalid_independence", 5, ref=event_id, field="independence")
+            normalized["independence"] = {"order_ref": order_ref}
         offsets_refs: tuple[str, ...] = ()
         if kind == "net":
             if "offsets" not in raw:
@@ -997,6 +1066,13 @@ def _parse_event(raw: Any) -> _Event:
             _raise("duplicate_item_id", 5, ref=decision_id, field="item_id")
         item_ids.add(item.item_id)
         items.append(item)
+
+    if any(item.kind in _STANDALONE_KINDS for item in items):
+        if len(items) != 1:
+            _raise("invalid_event", 5, ref=decision_id, field="items")
+        for key in ("settlement", "fund_internal", "pending"):
+            if key in raw:
+                _raise("invalid_event", 5, ref=decision_id, field=key)
 
     item_by_id = {item.item_id: item for item in items}
     owners: dict[str, str] = {}
@@ -1329,6 +1405,426 @@ def _evidence_fingerprints(
     return sorted(fingerprints)
 
 
+def _check_reconciliation_timing(
+    item: _Item,
+    event: _Event,
+    records_by_ref: dict[str, dict[str, str]],
+) -> None:
+    try:
+        checked = datetime.fromisoformat(item.reconciliation_checked_at)
+    except ValueError:
+        _raise("invalid_check", 5, ref=event.decision_id, field="checked_at")
+    if checked.tzinfo is None or checked.utcoffset() is None:
+        _raise("invalid_check", 5, ref=event.decision_id, field="checked_at")
+    row = records_by_ref.get(item.primary)
+    if row is None:
+        return
+    try:
+        occurred_text, _padded = money_proofs.format_time(
+            row, item.primary, "occurred_at", "time_precision", book=False
+        )
+        occurred = datetime.fromisoformat(occurred_text)
+    except Problem as exc:
+        if exc.exit_code == 6:
+            return
+        raise
+    except ValueError:
+        return
+    if occurred.tzinfo is None:
+        occurred = occurred.replace(tzinfo=ZoneInfo(TARGET_TIMEZONE))
+    if checked < occurred:
+        _raise(
+            "reconciliation_checked_at_precedes_income",
+            5,
+            ref=event.decision_id,
+            field="checked_at",
+        )
+
+
+def _note_insufficient_code(event: _Event, code: str) -> None:
+    if code == CAUSE_ACCOUNT or code in _ACCOUNT_UNMAPPED_CODES:
+        event.causes.add(CAUSE_ACCOUNT)
+    elif code == CAUSE_UNSUPPORTED or code in _UNSUPPORTED_EXPRESSION_CODES:
+        event.causes.add(CAUSE_UNSUPPORTED)
+    else:
+        event.causes.add(CAUSE_FACT)
+    event.codes.add(code)
+
+
+def _event_independence_eligible(event: _Event) -> bool:
+    if (
+        event.pending is not None
+        or event.settlement is not None
+        or event.fund_internal is not None
+        or not event.items
+        or any(kind in _COUPLED_LINK_CAUSES for kind, _target in event.links)
+    ):
+        return False
+    return all(
+        item.kind == "new"
+        and item.independence_verified
+        and len(item.emitted) == 1
+        and item.emitted[0][0] == ""
+        for item in event.items
+    )
+
+
+def _independent_pair_proven(
+    left_event: _Event,
+    left_item: _Item | None,
+    right_event: _Event,
+    right_item: _Item | None,
+    records_by_ref: dict[str, dict[str, str]],
+) -> bool:
+    if left_item is None or right_item is None or left_item is right_item:
+        return False
+    if left_item.kind != "new" or right_item.kind != "new":
+        return False
+    if not left_item.independence_verified or not right_item.independence_verified:
+        return False
+    if not _event_independence_eligible(left_event) or not _event_independence_eligible(
+        right_event
+    ):
+        return False
+    try:
+        return bool(
+            purchase_proofs.independent_pair(
+                left_item.normalized, right_item.normalized, records_by_ref
+            )
+        )
+    except Problem as exc:
+        if exc.exit_code == 6:
+            raise _Insufficient(exc.code, left_event.decision_id) from None
+        raise
+
+
+def _mark_strong_overlap(events_by_id: dict[str, _Event], left: str, right: str) -> None:
+    left_event = events_by_id[left]
+    right_event = events_by_id[right]
+    for event in (left_event, right_event):
+        event.causes.add(CAUSE_FACT)
+        event.codes.add("strong_overlap_candidate")
+    left_event._overlap_edges = sorted(  # type: ignore[attr-defined]
+        set(getattr(left_event, "_overlap_edges", [])) | {right}
+    )
+    right_event._overlap_edges = sorted(  # type: ignore[attr-defined]
+        set(getattr(right_event, "_overlap_edges", [])) | {left}
+    )
+
+
+def _link_candidate_events(
+    event: _Event,
+    candidate_refs: set[str],
+    claimed_refs: dict[str, str],
+    events_by_id: dict[str, _Event],
+) -> None:
+    for ref in sorted(candidate_refs):
+        owner_id = claimed_refs.get(ref)
+        if owner_id is None or owner_id == event.decision_id:
+            continue
+        owner_event = events_by_id.get(owner_id)
+        if owner_event is None:
+            continue
+        event._overlap_edges = sorted(  # type: ignore[attr-defined]
+            set(getattr(event, "_overlap_edges", [])) | {owner_id}
+        )
+        owner_event._overlap_edges = sorted(  # type: ignore[attr-defined]
+            set(getattr(owner_event, "_overlap_edges", [])) | {event.decision_id}
+        )
+
+
+def _apply_batch_pairs(
+    events: list[_Event],
+    pairs: list[tuple[str, str]],
+    output_owner: dict[str, tuple[_Event, _Item]],
+    records_by_ref: dict[str, dict[str, str]],
+) -> None:
+    events_by_id = {event.decision_id: event for event in events}
+    for left, right in pairs:
+        left_owner = output_owner.get(left)
+        right_owner = output_owner.get(right)
+        if left_owner is None or right_owner is None:
+            _raise("history_invalid", 5, field="history")
+        left_event, left_item = left_owner
+        right_event, right_item = right_owner
+        try:
+            proven = _independent_pair_proven(
+                left_event, left_item, right_event, right_item, records_by_ref
+            )
+        except _Insufficient as exc:
+            _mark_strong_overlap(events_by_id, left_event.decision_id, right_event.decision_id)
+            events_by_id[left_event.decision_id].codes.add(exc.code)
+            events_by_id[right_event.decision_id].codes.add(exc.code)
+            continue
+        if not proven:
+            _mark_strong_overlap(events_by_id, left_event.decision_id, right_event.decision_id)
+
+
+def _verify_set_order_proofs(events: list[_Event], record_id_of_ref: dict[str, str]) -> None:
+    for event in sorted(events, key=lambda ev: ev.decision_id):
+        for item in sorted(event.items, key=lambda it: it.item_id):
+            if item.kind != "equivalent_set" or item.set_proof is None:
+                continue
+            raw_ids = item.set_proof.get("order_record_ids")
+            if (
+                not isinstance(raw_ids, list)
+                or not raw_ids
+                or any(not isinstance(value, str) or value == "" for value in raw_ids)
+                or len(set(raw_ids)) != len(raw_ids)
+            ):
+                _raise("invalid_check", 5, ref=event.decision_id, field="order_record_ids")
+            full_ids = {record_id_of_ref[ref] for ref in item.refs}
+            if any(value not in full_ids for value in raw_ids):
+                _raise(
+                    "check_order_record_ids_mismatch",
+                    5,
+                    ref=event.decision_id,
+                    field="order_record_ids",
+                )
+            if item.set_resolved:
+                kept_parts = {part for part, _tx in item.emitted}
+                expected = sorted(
+                    {
+                        record_id_of_ref[ref]
+                        for ref in item.order_refs
+                        if item.order_parts.get(ref) in kept_parts
+                    }
+                )
+            else:
+                expected = sorted({record_id_of_ref[ref] for ref in item.order_refs})
+            if set(raw_ids) != set(expected):
+                _raise(
+                    "check_order_record_ids_mismatch",
+                    5,
+                    ref=event.decision_id,
+                    field="order_record_ids",
+                )
+
+
+def _record_withdrawal_source_ids(item: _Item) -> set[str]:
+    source_ids: set[str] = set()
+    for _part, tx in item.emitted:
+        if tx.get("type") != "withdrawal":
+            continue
+        source = tx.get("source")
+        if isinstance(source, dict):
+            source_id = source.get("id")
+            if isinstance(source_id, str) and source_id != "":
+                source_ids.add(source_id)
+    if not source_ids and item.kind == "equivalent_set":
+        for entry in item.normalized.get("orders", []):
+            if not isinstance(entry, dict):
+                continue
+            raw_tx = entry.get("transaction")
+            if not isinstance(raw_tx, dict) or raw_tx.get("type") != "withdrawal":
+                continue
+            source = raw_tx.get("source")
+            if isinstance(source, dict):
+                source_id = source.get("id")
+                if isinstance(source_id, str) and source_id != "":
+                    source_ids.add(source_id)
+    elif not source_ids and item.kind in _NEW_LIKE_KINDS:
+        raw_tx = item.normalized.get("transaction")
+        if isinstance(raw_tx, dict) and raw_tx.get("type") == "withdrawal":
+            source = raw_tx.get("source")
+            if isinstance(source, dict):
+                source_id = source.get("id")
+                if isinstance(source_id, str) and source_id != "":
+                    source_ids.add(source_id)
+    return source_ids
+
+
+def _raw_transaction_currency(
+    raw_tx: dict[str, Any], records_by_ref: dict[str, dict[str, str]]
+) -> str:
+    amount_from = raw_tx.get("amount_from")
+    if not isinstance(amount_from, str) or "." not in amount_from:
+        return ""
+    ref, field_name = amount_from.split(".", 1)
+    if field_name not in money_proofs.PAIR_CURRENCY:
+        return ""
+    row = records_by_ref.get(ref)
+    if row is None:
+        return ""
+    try:
+        money = money_proofs.parse_record_money(row, ref)
+    except Problem:
+        money = None
+    if money is not None:
+        pair = money.pairs.get(field_name)
+        if pair is not None:
+            return pair.currency
+        currencies = money.currencies()
+        if len(currencies) == 1:
+            return currencies[0]
+    direct = row.get(money_proofs.PAIR_CURRENCY[field_name], "").strip()
+    if money_proofs.is_currency(direct):
+        return direct
+    raw_currencies = {
+        row.get(col, "").strip()
+        for col in ("currency", "actual_currency")
+        if money_proofs.is_currency(row.get(col, "").strip())
+    }
+    if len(raw_currencies) == 1:
+        return next(iter(raw_currencies))
+    return ""
+
+
+def _record_withdrawal_currencies(
+    item: _Item, records_by_ref: dict[str, dict[str, str]]
+) -> set[str]:
+    currencies: set[str] = set()
+    for _part, tx in item.emitted:
+        if tx.get("type") != "withdrawal":
+            continue
+        currency_code = tx.get("currency_code")
+        if isinstance(currency_code, str) and money_proofs.is_currency(currency_code):
+            currencies.add(currency_code)
+    if not currencies and item.kind == "equivalent_set":
+        for entry in item.normalized.get("orders", []):
+            if not isinstance(entry, dict):
+                continue
+            raw_tx = entry.get("transaction")
+            if not isinstance(raw_tx, dict) or raw_tx.get("type") != "withdrawal":
+                continue
+            currency_code = _raw_transaction_currency(raw_tx, records_by_ref)
+            if currency_code:
+                currencies.add(currency_code)
+    elif not currencies and item.kind in _NEW_LIKE_KINDS:
+        raw_tx = item.normalized.get("transaction")
+        if isinstance(raw_tx, dict) and raw_tx.get("type") == "withdrawal":
+            currency_code = _raw_transaction_currency(raw_tx, records_by_ref)
+            if currency_code:
+                currencies.add(currency_code)
+    return currencies
+
+
+def _platform_cards_match(
+    left_cards: set[tuple[str, str, str, str, str]],
+    right_cards: set[tuple[str, str, str, str, str]],
+) -> bool:
+    for left_source, left_file, left_bank, left_tail, left_type in left_cards:
+        for right_source, right_file, right_bank, right_tail, right_type in right_cards:
+            if (left_source, left_file, left_bank, left_tail) != (
+                right_source,
+                right_file,
+                right_bank,
+                right_tail,
+            ):
+                continue
+            if left_type != "" and right_type != "" and left_type != right_type:
+                continue
+            return True
+    return False
+
+
+def _validate_consumption_source_mapping(
+    events: list[_Event],
+    records_by_ref: dict[str, dict[str, str]],
+    movement_module: Any,
+) -> None:
+    """Narrow same-batch source account consistency for new consumption proofs.
+
+    Only explicit withdrawal ``source.id`` values in the same currency are
+    compared, keyed by the existing record identity helper (specific raw
+    account, same bank original, or same platform file/tool) and canonical
+    platform card identity.  Other transaction types, transfers, names and
+    legacy decisions without the new proof forms are never involved.
+    """
+    store = movement_module._RecordStore(records_by_ref)
+    entries: list[
+        tuple[
+            _Event,
+            _Item,
+            set[tuple[str, ...]],
+            set[tuple[str, str, str, str, str]],
+            set[str],
+            set[str],
+        ]
+    ] = []
+    for event in sorted(events, key=lambda ev: ev.decision_id):
+        for item in sorted(event.items, key=lambda it: it.item_id):
+            if item.kind not in _OUTPUT_KINDS:
+                continue
+            source_ids = _record_withdrawal_source_ids(item)
+            if not source_ids:
+                continue
+            if item.kind == "equivalent_set":
+                refs = item.refs
+            elif item.kind in _NEW_LIKE_KINDS:
+                refs = tuple(
+                    ref
+                    for ref in item.refs
+                    if ref == item.primary
+                    or records_by_ref.get(ref, {}).get("direction", "") == "out"
+                )
+            else:
+                continue
+            identities: set[tuple[str, ...]] = set()
+            card_identities: set[tuple[str, str, str, str, str]] = set()
+            for ref in refs:
+                identity = movement_module._record_identity(store, ref)
+                if identity is not None:
+                    identities.add(tuple(identity))
+                row = records_by_ref.get(ref)
+                if row is not None:
+                    card_identity = purchase_proofs.platform_card_identity(row)
+                    if card_identity is not None:
+                        card_identities.add(card_identity)
+            currencies = _record_withdrawal_currencies(item, records_by_ref)
+            left_special = item.kind == "equivalent_set" or (
+                item.kind == "new" and "independence" in item.normalized
+            )
+            if identities or card_identities or (left_special and len(source_ids) > 1):
+                entries.append((event, item, identities, card_identities, currencies, source_ids))
+    for (
+        left_event,
+        left_item,
+        left_identities,
+        left_cards,
+        left_currencies,
+        left_ids,
+    ) in entries:
+        left_special = left_item.kind == "equivalent_set" or (
+            left_item.kind == "new" and "independence" in left_item.normalized
+        )
+        if not left_special:
+            continue
+        if len(left_ids) > 1:
+            raise Problem(
+                "batch_source_mapping_conflict",
+                5,
+                ref=left_event.decision_id,
+                field="source",
+            )
+        if not left_currencies:
+            continue
+        for (
+            right_event,
+            right_item,
+            right_identities,
+            right_cards,
+            right_currencies,
+            right_ids,
+        ) in entries:
+            if left_event is right_event and left_item is right_item:
+                continue
+            if not (left_currencies & right_currencies):
+                continue
+            if not (
+                (left_identities & right_identities)
+                or _platform_cards_match(left_cards, right_cards)
+            ):
+                continue
+            if any(left_id != right_id for left_id in left_ids for right_id in right_ids):
+                raise Problem(
+                    "batch_source_mapping_conflict",
+                    5,
+                    ref=left_event.decision_id,
+                    field="source",
+                )
+
+
 # ---------------------------------------------------------------------------
 # Plan entry point
 # ---------------------------------------------------------------------------
@@ -1343,6 +1839,7 @@ def plan(
     partial: bool = False,
     header: dict[str, Any] | None = None,
     batch_id: str | None = None,
+    _legacy_candidates: bool = False,
 ) -> dict[str, Any]:
     """Validate and plan a complete /2 decision set.
 
@@ -1379,6 +1876,12 @@ def plan(
     else:
         rules_ref = ""
         rules_digest = ""
+    rules_bound = (
+        header is not None
+        and rules_ref != ""
+        and rules_digest != ""
+        and _HEX64_RE.fullmatch(rules_digest) is not None
+    )
 
     if not isinstance(decisions, list):
         _raise("invalid_decisions", 5, field="decisions")
@@ -1407,6 +1910,35 @@ def plan(
             if target not in by_event_id:
                 _raise("link_target_invalid", 5, ref=event.decision_id, field="links")
     _check_link_cycles(events, by_event_id)
+
+    # Program-derived anchors/primary and stable order output parts.
+    for event in sorted(events, key=lambda ev: ev.decision_id):
+        for item in sorted(event.items, key=lambda it: it.item_id):
+            if item.kind == "equivalent_set":
+                anchor_ref = purchase_proofs.set_anchor(item.normalized, records_by_ref)
+                if (
+                    not isinstance(anchor_ref, str)
+                    or not _is_key(anchor_ref)
+                    or anchor_ref not in item.order_refs
+                ):
+                    _raise("invalid_equivalent_set", 5, ref=event.decision_id, field="orders")
+                item.primary = anchor_ref
+                item.anchor = anchor_ref
+                order_parts: dict[str, str] = {}
+                seen_parts: set[str] = set()
+                for order_ref in item.order_refs:
+                    part = purchase_proofs.order_part(records_by_ref[order_ref])
+                    if not isinstance(part, str) or part == "" or part in seen_parts:
+                        _raise(
+                            "invalid_equivalent_set",
+                            5,
+                            ref=event.decision_id,
+                            field="orders",
+                        )
+                    seen_parts.add(part)
+                    order_parts[order_ref] = part
+                item.order_parts = order_parts
+                item.anchor_record_id = record_by_ref[anchor_ref].record_id
 
     # Relation scope must be explicitly complete; empty links alone never release.
     for event in sorted(events, key=lambda ev: ev.decision_id):
@@ -1461,6 +1993,24 @@ def plan(
                     event.causes.add(CAUSE_FACT)
                     event.codes.add(exc.code)
 
+        event_candidate_refs: set[str] = set()
+        # Claimed independence is validated before it can ever release a pair.
+        for item in event.items:
+            if item.kind == "new" and "independence" in item.normalized:
+                try:
+                    purchase_proofs.validate_independence(
+                        item.normalized,
+                        records_by_ref,
+                        candidate_refs=event_candidate_refs,
+                    )
+                except Problem as exc:
+                    if exc.exit_code == 6:
+                        _note_insufficient_code(event, exc.code)
+                    else:
+                        raise
+                else:
+                    item.independence_verified = True
+
         # Existing items: bind proofs and verify primary evidence.
         for item in event.items:
             if item.kind != "existing":
@@ -1489,10 +2039,11 @@ def plan(
                 event.causes.add(CAUSE_FACT)
                 event.codes.add(exc.code)
 
-        # New-like items: ledger proof binding (all new-like kinds need not_found).
+        # Check-bound items: canonical ledger proof binding, then objective resolution.
         for item in event.items:
-            if item.kind not in _NEW_LIKE_KINDS:
+            if item.kind not in (_NEW_LIKE_KINDS | {"equivalent_set", "reconciliation_only"}):
                 continue
+            proof = None
             try:
                 proof = _proof_for_item(
                     item, event, enriched_events[event.decision_id], proofs, ledger_module, ledger
@@ -1500,29 +2051,74 @@ def plan(
             except _Insufficient as exc:
                 event.causes.add(CAUSE_FACT)
                 event.codes.add(exc.code)
-                continue
-            if proof is None:
-                event.causes.add(CAUSE_FACT)
-                event.codes.add("missing_check")
-                continue
-            if proof.get("result") != "not_found":
-                _raise("check_result_mismatch", 5, ref=event.decision_id, field="checks")
-            item.check_id = str(proof.get("check_id", ""))
+            else:
+                if proof is None:
+                    event.causes.add(CAUSE_FACT)
+                    event.codes.add("missing_check")
+            if proof is not None:
+                expected_result = (
+                    "asset_reviewed" if item.kind == "reconciliation_only" else "not_found"
+                )
+                if proof.get("result") != expected_result:
+                    _raise("check_result_mismatch", 5, ref=event.decision_id, field="checks")
+                item.check_id = str(proof.get("check_id", ""))
+                if item.kind == "equivalent_set":
+                    item.set_proof = copy.deepcopy(proof)
+                elif item.kind == "reconciliation_only":
+                    item.reconciliation_checked_at = str(proof.get("checked_at", ""))
+                    item.reconciliation_scope = str(proof.get("scope", ""))
+                    item.reconciliation_asset_account_id = str(proof.get("asset_account_id", ""))
+                    item.reconciliation_policy = str(proof.get("policy", ""))
 
-        # Movement resolves emitting new-like items and validates conservation.
+            if item.kind != "reconciliation_only":
+                continue
+            try:
+                resolved = reconciliation.resolve(item.normalized, records_by_ref, ledger)
+            except Problem as exc:
+                if exc.exit_code == 6:
+                    _note_insufficient_code(event, exc.code)
+                elif exc.exit_code == 5:
+                    raise
+                else:
+                    raise
+            else:
+                if (
+                    not isinstance(resolved, dict)
+                    or not isinstance(resolved.get("amount"), str)
+                    or not isinstance(resolved.get("currency_code"), str)
+                ):
+                    _raise(
+                        "reconciliation_invalid",
+                        5,
+                        ref=event.decision_id,
+                        field="reconciliation",
+                    )
+                item.resolved_amount = str(resolved.get("amount", ""))
+                item.resolved_currency = str(resolved.get("currency_code", ""))
+            if proof is not None:
+                _check_reconciliation_timing(item, event, records_by_ref)
+            if not rules_bound:
+                event.causes.add(CAUSE_FACT)
+                event.codes.add("rules_unbound")
+
+        # Movement / set resolution validates proofs and emits candidate outputs.
+        set_items = [item for item in event.items if item.kind == "equivalent_set"]
         movement_items = [
             item for item in event.items if item.kind in _NEW_LIKE_KINDS or item.kind == "write_off"
         ]
-        if movement_items:
+        raw_txs: list[Any] = []
+        if set_items:
+            set_item = set_items[0]
             try:
-                raw_txs = movement.resolve_event(_movement_event(event), records_by_ref)
+                raw_txs = purchase_proofs.resolve_set(
+                    set_item.normalized,
+                    records_by_ref,
+                    event.decision_id,
+                    candidate_refs=event_candidate_refs,
+                )
             except Problem as exc:
                 if exc.exit_code == 6:
-                    if exc.code in {"account_unmapped"}:
-                        event.causes.add(CAUSE_ACCOUNT)
-                    else:
-                        event.causes.add(CAUSE_FACT)
-                    event.codes.add(exc.code)
+                    _note_insufficient_code(event, exc.code)
                     raw_txs = []
                 else:
                     if exc.exit_code == 2:
@@ -1533,6 +2129,27 @@ def plan(
                         ref=exc.ref or event.decision_id,
                         field=exc.field,
                     ) from None
+            else:
+                set_item.set_resolved = True
+        elif movement_items:
+            try:
+                raw_txs = movement.resolve_event(
+                    _movement_event(event, strip_independence=True), records_by_ref
+                )
+            except Problem as exc:
+                if exc.exit_code == 6:
+                    _note_insufficient_code(event, exc.code)
+                    raw_txs = []
+                else:
+                    if exc.exit_code == 2:
+                        raise
+                    raise Problem(
+                        exc.code,
+                        5,
+                        ref=exc.ref or event.decision_id,
+                        field=exc.field,
+                    ) from None
+        if set_items or movement_items:
             if not isinstance(raw_txs, list):
                 _raise("movement_output_invalid", 5, ref=event.decision_id, field="items")
             item_by_id = {item.item_id: item for item in event.items}
@@ -1548,7 +2165,7 @@ def plan(
                     _raise("movement_output_invalid", 5, ref=event.decision_id, field="items")
                 part = part_raw
                 owner_item = item_by_id[item_id]
-                if owner_item.kind not in _NEW_LIKE_KINDS:
+                if owner_item.kind not in _OUTPUT_KINDS:
                     _raise("movement_output_invalid", 5, ref=event.decision_id, field="items")
                 tx = {
                     key: value
@@ -1560,19 +2177,41 @@ def plan(
                 per_item.setdefault(item_id, []).append((part, tx))
             for item_id, outputs in per_item.items():
                 parts = [part for part, _tx in outputs]
-                if any(part == "" for part in parts) and len(parts) != 1:
-                    _raise("movement_output_invalid", 5, ref=event.decision_id, field="items")
-                if len(set(parts)) != len(parts):
-                    _raise("movement_output_invalid", 5, ref=event.decision_id, field="items")
-                item_by_id[item_id].emitted = outputs
+                owner_item = item_by_id[item_id]
+                if owner_item.kind == "equivalent_set":
+                    expected_parts = set(owner_item.order_parts.values())
+                    if (
+                        any(part == "" for part in parts)
+                        or set(parts) != expected_parts
+                        or len(parts) != len(expected_parts)
+                    ):
+                        _raise("movement_output_invalid", 5, ref=event.decision_id, field="items")
+                else:
+                    if any(part == "" for part in parts) and len(parts) != 1:
+                        _raise("movement_output_invalid", 5, ref=event.decision_id, field="items")
+                    if len(set(parts)) != len(parts):
+                        _raise("movement_output_invalid", 5, ref=event.decision_id, field="items")
+                owner_item.emitted = outputs
+            for item in event.items:
+                if (
+                    item.kind == "new"
+                    and item.independence_verified
+                    and item.emitted
+                    and (len(item.emitted) != 1 or item.emitted[0][0] != "")
+                ):
+                    event.causes.add(CAUSE_FACT)
+                    event.codes.add("independence_unproven")
+                    item.independence_verified = False
 
         # Assign external identities and build firefly-shaped transactions.
         emitting_items_by_anchor: dict[str, list[_Item]] = {}
         for item in event.items:
-            if item.kind in _NEW_LIKE_KINDS:
-                anchor_rec = record_by_ref[item.anchor]
-                item.anchor_record_id = anchor_rec.record_id
-                emitting_items_by_anchor.setdefault(item.anchor_record_id, []).append(item)
+            if item.kind in _OUTPUT_KINDS:
+                if item.anchor:
+                    anchor_rec = record_by_ref[item.anchor]
+                    item.anchor_record_id = anchor_rec.record_id
+                if item.anchor_record_id:
+                    emitting_items_by_anchor.setdefault(item.anchor_record_id, []).append(item)
         for anchor_record_id, anchor_items in emitting_items_by_anchor.items():
             sole = len(anchor_items) == 1
             for item in sorted(anchor_items, key=lambda it: it.item_id):
@@ -1612,6 +2251,8 @@ def plan(
                             ref=event.decision_id,
                             field="items",
                         )
+
+        _link_candidate_events(event, event_candidate_refs, claimed_refs, by_event_id)
 
         # Per-event representability: map account/unsupported failures to causes.
         if event.transactions:
@@ -1706,6 +2347,16 @@ def plan(
         event.causes.update(causes_raw)
         event.codes.update(codes_raw)
 
+    _validate_consumption_source_mapping(events, records_by_ref, movement)
+
+    output_owner: dict[str, tuple[_Event, _Item]] = {}
+    for event in events:
+        for item in event.items:
+            for _part, tx in item.emitted:
+                external_id = str(tx.get("external_id", ""))
+                if external_id:
+                    output_owner[external_id] = (event, item)
+
     # Zero-output items (write_off/no_movement/pending and non-emitting
     # new-like items) still participate in historical conflict preflight.
     zero_evidence_entries: list[dict[str, Any]] = []
@@ -1725,23 +2376,36 @@ def plan(
         for item in sorted(event.items, key=lambda it: it.item_id):
             if item.kind == "existing":
                 continue
-            if item.kind in _NEW_LIKE_KINDS and item.emitted:
+            if item.kind in _OUTPUT_KINDS and item.emitted:
                 continue
-            anchor_record_id = item.anchor_record_id if item.kind in _NEW_LIKE_KINDS else ""
-            zero_evidence_entries.append(
-                {
-                    "evidence_only": True,
-                    "event_id": event.decision_id,
-                    "item_id": "",
-                    "kind": item.kind,
-                    "anchor_record_id": anchor_record_id,
-                    "record_ids": sorted(record_id_of_ref[ref] for ref in item.refs),
-                }
-            )
+            if item.kind in _OUTPUT_KINDS:
+                anchor_record_id = item.anchor_record_id
+            elif item.kind == "reconciliation_only":
+                anchor_record_id = record_id_of_ref[item.primary]
+            else:
+                anchor_record_id = ""
+            entry: dict[str, Any] = {
+                "evidence_only": True,
+                "event_id": event.decision_id,
+                "item_id": "",
+                "kind": item.kind,
+                "anchor_record_id": anchor_record_id,
+                "record_ids": sorted(record_id_of_ref[ref] for ref in item.refs),
+            }
+            if item.kind == "reconciliation_only":
+                entry["evidence_fingerprints"] = _evidence_fingerprints(
+                    history_module, records_by_ref, item.refs
+                )
+            zero_evidence_entries.append(entry)
     planned_preflight = [*all_planned_new, *zero_evidence_entries]
 
     # History readback preflight (authoritative HistoryState model).
-    resolved_history = history_module.preflight_plan(history, ledger, planned_preflight)
+    if _legacy_candidates:
+        resolved_history = history_module.preflight_plan(
+            history, ledger, planned_preflight, _legacy_candidates=True
+        )
+    else:
+        resolved_history = history_module.preflight_plan(history, ledger, planned_preflight)
     if not isinstance(resolved_history, dict):
         _raise("history_invalid", 5, field="history")
     pending_raw = resolved_history.get("pending", {})
@@ -1783,8 +2447,27 @@ def plan(
             raise Problem("history_item_active", 5, ref=event_ref, field="external_id")
         _omit_active_outputs(events, active_omitted_external_ids)
 
+    _verify_set_order_proofs(events, record_id_of_ref)
+
+    if not _legacy_candidates:
+        batch_pairs_raw = resolved_history.get("batch_pairs", [])
+        if not isinstance(batch_pairs_raw, list):
+            _raise("history_invalid", 5, field="history")
+        batch_pairs: list[tuple[str, str]] = []
+        for pair in batch_pairs_raw:
+            if (
+                not isinstance(pair, (list, tuple))
+                or len(pair) != 2
+                or any(
+                    not isinstance(external_id, str) or external_id == "" for external_id in pair
+                )
+            ):
+                _raise("history_invalid", 5, field="history")
+            batch_pairs.append((str(pair[0]), str(pair[1])))
+        _apply_batch_pairs(events, batch_pairs, output_owner, records_by_ref)
+
     # Conservative automatic coupling for strong cross-event candidates.
-    _couple_strong_candidates(events, indexed)
+    _couple_strong_candidates(events, indexed, legacy=_legacy_candidates)
 
     # Component closure: links + automatic candidate edges.
     _apply_closure(events, by_event_id)
@@ -1832,43 +2515,62 @@ def plan(
     items_audit: list[dict[str, Any]] = []
     for event in sorted(events, key=lambda ev: ev.decision_id):
         for item in sorted(event.items, key=lambda it: it.item_id):
-            items_audit.append(
-                {
-                    "event_id": event.decision_id,
-                    "item_id": item.item_id,
-                    "kind": item.kind,
-                    "refs": list(item.refs),
-                    "primary": item.primary,
-                    "status": "deferred" if event.deferred else "selected",
-                    "causes": sorted(event.causes),
-                    "closure_from": sorted(event.closure_from),
-                    "readback_frozen": event.readback_frozen,
-                    "check_id": item.check_id,
-                    "external_id": item.external_id,
-                    "external_ids": sorted(item.external_ids),
-                    "outputs": [
-                        {
-                            "external_id": str(tx["external_id"]),
-                            "part": part,
-                        }
-                        for part, tx in sorted(
-                            item.emitted,
-                            key=lambda pair: (pair[0], str(pair[1].get("external_id", ""))),
-                        )
-                    ],
-                    "omitted_active": sorted(
-                        item.omitted_active,
-                        key=lambda entry: (entry["part"], entry["external_id"]),
-                    ),
-                    "anchor_record_id": item.anchor_record_id,
-                    "existing_group_id": item.existing_group_id,
-                    "existing_journal_id": item.chosen_journal_id or item.existing_journal_id,
-                    "offsets": list(item.offsets),
-                    "relation": item.relation,
-                    "code": item.code,
-                    "reason": item.reason,
+            audit_entry: dict[str, Any] = {
+                "event_id": event.decision_id,
+                "item_id": item.item_id,
+                "kind": item.kind,
+                "refs": list(item.refs),
+                "primary": item.primary,
+                "status": "deferred" if event.deferred else "selected",
+                "causes": sorted(event.causes),
+                "closure_from": sorted(event.closure_from),
+                "readback_frozen": event.readback_frozen,
+                "check_id": item.check_id,
+                "external_id": item.external_id,
+                "external_ids": sorted(item.external_ids),
+                "outputs": [
+                    {
+                        "external_id": str(tx["external_id"]),
+                        "part": part,
+                    }
+                    for part, tx in sorted(
+                        item.emitted,
+                        key=lambda pair: (pair[0], str(pair[1].get("external_id", ""))),
+                    )
+                ],
+                "omitted_active": sorted(
+                    item.omitted_active,
+                    key=lambda entry: (entry["part"], entry["external_id"]),
+                ),
+                "anchor_record_id": item.anchor_record_id,
+                "existing_group_id": item.existing_group_id,
+                "existing_journal_id": item.chosen_journal_id or item.existing_journal_id,
+                "offsets": list(item.offsets),
+                "relation": item.relation,
+                "code": item.code,
+                "reason": item.reason,
+            }
+            if item.kind == "equivalent_set":
+                audit_entry["bank_refs"] = list(item.bank_refs)
+                audit_entry["orders"] = {
+                    ref: item.order_parts[ref] for ref in sorted(item.order_parts)
                 }
-            )
+            if "independence" in item.normalized:
+                audit_entry["independence"] = copy.deepcopy(item.normalized["independence"])
+            if item.kind == "reconciliation_only":
+                audit_entry["rules_digest"] = rules_digest
+                audit_entry["reconciliation"] = {
+                    "amount": item.resolved_amount,
+                    "currency_code": item.resolved_currency,
+                    "asset_account_id": item.reconciliation_asset_account_id
+                    or item.normalized["asset_account_id"],
+                    "policy": item.reconciliation_policy or item.normalized["policy"],
+                    "amount_from": item.normalized["amount_from"],
+                    "basis": copy.deepcopy(item.normalized["basis"]),
+                    "checked_at": item.reconciliation_checked_at,
+                    "scope": item.reconciliation_scope,
+                }
+            items_audit.append(audit_entry)
 
     selected_audit = [
         {
@@ -1896,28 +2598,41 @@ def plan(
     total_items = sum(len(event.items) for event in events)
     selected_items = sum(len(event.items) for event in selected_events)
     deferred_items = sum(len(event.items) for event in deferred)
-    return {
+    has_reconciliation_only = any(
+        item.kind == "reconciliation_only" for event in events for item in event.items
+    )
+    counts: dict[str, Any] = {
+        "records": len(indexed),
+        "events": len(events),
+        "items": total_items,
+        "selected_events": len(selected_events),
+        "deferred_events": len(deferred),
+        "selected_items": selected_items,
+        "deferred_items": deferred_items,
+        "transactions": len(selected_transactions),
+    }
+    result: dict[str, Any] = {
         "schema": PLAN_SCHEMA,
         "mode": "partial" if partial else "strict",
         "ledger_digest": ledger_digest,
         "rules_ref": rules_ref,
         "rules_digest": rules_digest,
-        "counts": {
-            "records": len(indexed),
-            "events": len(events),
-            "items": total_items,
-            "selected_events": len(selected_events),
-            "deferred_events": len(deferred),
-            "selected_items": selected_items,
-            "deferred_items": deferred_items,
-            "transactions": len(selected_transactions),
-        },
+        "counts": counts,
         "evidence": evidence_audit,
         "items": items_audit,
         "selected": selected_audit,
         "deferred": deferred_audit,
         "transactions": selected_transactions,
     }
+    if has_reconciliation_only:
+        selected_reconciliation = sum(
+            1
+            for entry in items_audit
+            if entry["kind"] == "reconciliation_only" and entry["status"] == "selected"
+        )
+        counts["reconciliation_only"] = selected_reconciliation
+        result["reconciliation_only"] = reconciliation.summarize(items_audit)
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1950,11 +2665,17 @@ def _omit_active_outputs(events: list[_Event], active_external_ids: set[str]) ->
         ]
 
 
-def _movement_event(event: _Event) -> dict[str, Any]:
+def _movement_event(event: _Event, *, strip_independence: bool = False) -> dict[str, Any]:
+    items: list[dict[str, Any]] = []
+    for item in event.items:
+        item_copy = dict(item.normalized)
+        if strip_independence:
+            item_copy.pop("independence", None)
+        items.append(item_copy)
     return {
         "decision_id": event.decision_id,
         "members": list(event.members),
-        "items": [dict(item.normalized) for item in event.items],
+        "items": items,
         "links": [{"kind": kind, "target": target} for kind, target in event.links],
         "reason": event.reason,
         **({"reason_code": event.reason_code} if event.reason_code else {}),
@@ -1987,69 +2708,83 @@ def _check_link_cycles(events: list[_Event], by_event_id: dict[str, _Event]) -> 
                 _raise("link_cycle", 5, ref=found, field="links")
 
 
-def _candidate_keys(
-    event: _Event, records_by_ref: dict[str, dict[str, str]]
-) -> set[tuple[str, ...]]:
+def _ref_candidate_keys(row: dict[str, str]) -> set[tuple[str, ...]]:
     keys: set[tuple[str, ...]] = set()
-    scan_refs: set[str] = set()
-    for item in event.items:
-        if item.kind in _NEW_LIKE_KINDS or item.kind == "pending":
-            scan_refs.update(item.refs)
-    if not event.items:
-        scan_refs.update(event.members)
-    for ref in sorted(scan_refs):
-        row = records_by_ref[ref]
-        amount = ""
-        currency = ""
-        for field_name in _AMOUNT_FIELDS:
-            raw_amount = row.get(field_name, "")
-            raw_currency = row.get(_PAIR_CURRENCY[field_name], "")
-            if raw_amount != "" and raw_currency != "":
-                amount = raw_amount
-                currency = raw_currency
-                break
-        occurred = row.get("occurred_at", "")
-        day = occurred[:10]
-        direction = row.get("direction", "")
-        if amount != "" and currency != "" and day != "":
-            keys.add(
-                (
-                    "evidence",
-                    row.get("source", ""),
-                    day,
-                    amount,
-                    currency,
-                    direction,
-                    row.get("account_raw", ""),
-                    row.get("counterparty_raw", ""),
-                )
-            )
-        source = row.get("source", "")
-        for id_field in ("transaction_id", "order_id"):
-            identifier = row.get(id_field, "")
-            if identifier != "":
-                keys.add(("source_ref", source, id_field, identifier))
-    for tx in event.transactions:
+    amount = ""
+    currency = ""
+    for field_name in _AMOUNT_FIELDS:
+        raw_amount = row.get(field_name, "")
+        raw_currency = row.get(_PAIR_CURRENCY[field_name], "")
+        if raw_amount != "" and raw_currency != "":
+            amount = raw_amount
+            currency = raw_currency
+            break
+    occurred = row.get("occurred_at", "")
+    day = occurred[:10]
+    direction = row.get("direction", "")
+    if amount != "" and currency != "" and day != "":
         keys.add(
             (
-                "transaction",
-                str(tx.get("type", "")),
-                canonical(tx.get("source")),
-                canonical(tx.get("destination")),
-                str(tx.get("amount", "")),
-                str(tx.get("currency_code", "")),
-                str(tx.get("date", ""))[:10],
+                "evidence",
+                row.get("source", ""),
+                day,
+                amount,
+                currency,
+                direction,
+                row.get("account_raw", ""),
+                row.get("counterparty_raw", ""),
             )
         )
+    source = row.get("source", "")
+    for id_field in ("transaction_id", "order_id"):
+        identifier = row.get(id_field, "")
+        if identifier != "":
+            keys.add(("source_ref", source, id_field, identifier))
     return keys
 
 
-def _couple_strong_candidates(events: list[_Event], records: list[_Record]) -> None:
+def _transaction_candidate_key(tx: dict[str, Any]) -> tuple[str, ...]:
+    return (
+        "transaction",
+        str(tx.get("type", "")),
+        canonical(tx.get("source")),
+        canonical(tx.get("destination")),
+        str(tx.get("amount", "")),
+        str(tx.get("currency_code", "")),
+        str(tx.get("date", ""))[:10],
+    )
+
+
+def _candidate_contributions(
+    event: _Event, records_by_ref: dict[str, dict[str, str]]
+) -> list[tuple[tuple[str, ...], str]]:
+    contributions: set[tuple[tuple[str, ...], str]] = set()
+    if event.items:
+        for item in event.items:
+            if item.kind in _SCAN_REF_KINDS:
+                for ref in item.refs:
+                    row = records_by_ref.get(ref)
+                    if row is not None:
+                        for key in _ref_candidate_keys(row):
+                            contributions.add((key, item.item_id))
+            if item.kind in _OUTPUT_KINDS:
+                for _part, tx in item.emitted:
+                    contributions.add((_transaction_candidate_key(tx), item.item_id))
+    else:
+        for ref in event.members:
+            row = records_by_ref.get(ref)
+            if row is not None:
+                for key in _ref_candidate_keys(row):
+                    contributions.add((key, ""))
+    return sorted(contributions)
+
+
+def _legacy_couple_strong_candidates(events: list[_Event], records: list[_Record]) -> None:
     records_by_ref = {rec.ref: rec.row for rec in records}
     owner: dict[tuple[str, ...], list[str]] = {}
     for event in events:
-        event._candidate_keys_cache = _candidate_keys(event, records_by_ref)  # type: ignore[attr-defined]
-        for key in event._candidate_keys_cache:  # type: ignore[attr-defined]
+        keys = {key for key, _item_id in _candidate_contributions(event, records_by_ref)}
+        for key in keys:
             owner.setdefault(key, []).append(event.decision_id)
     event_by_id = {event.decision_id: event for event in events}
     for event_ids in owner.values():
@@ -2063,6 +2798,56 @@ def _couple_strong_candidates(events: list[_Event], records: list[_Record]) -> N
             event._overlap_edges = sorted(  # type: ignore[attr-defined]
                 set(getattr(event, "_overlap_edges", [])) | (set(unique) - {event_id})
             )
+
+
+def _couple_strong_candidates(
+    events: list[_Event], records: list[_Record], *, legacy: bool = False
+) -> None:
+    if legacy:
+        _legacy_couple_strong_candidates(events, records)
+        return
+    records_by_ref = {rec.ref: rec.row for rec in records}
+    events_by_id = {event.decision_id: event for event in events}
+    items_by_event = {
+        event.decision_id: {item.item_id: item for item in event.items} for event in events
+    }
+    owner: dict[tuple[str, ...], dict[tuple[str, str], _Item | None]] = {}
+    for event in events:
+        for key, item_id in _candidate_contributions(event, records_by_ref):
+            item = items_by_event[event.decision_id].get(item_id) if item_id else None
+            owner.setdefault(key, {})[(event.decision_id, item_id)] = item
+    for key, contributors in owner.items():
+        if len(contributors) < 2:
+            continue
+        key_kind = str(key[0]) if key else ""
+        ordered_keys = sorted(contributors)
+        for left_index in range(len(ordered_keys)):
+            left_event_id, _left_item_id = ordered_keys[left_index]
+            left_event = events_by_id[left_event_id]
+            left_item = contributors[ordered_keys[left_index]]
+            for right_index in range(left_index + 1, len(ordered_keys)):
+                right_event_id, _right_item_id = ordered_keys[right_index]
+                if right_event_id == left_event_id:
+                    continue
+                right_event = events_by_id[right_event_id]
+                right_item = contributors[ordered_keys[right_index]]
+                proven = False
+                if key_kind != "source_ref":
+                    try:
+                        proven = _independent_pair_proven(
+                            left_event,
+                            left_item,
+                            right_event,
+                            right_item,
+                            records_by_ref,
+                        )
+                    except _Insufficient as exc:
+                        _mark_strong_overlap(events_by_id, left_event_id, right_event_id)
+                        events_by_id[left_event_id].codes.add(exc.code)
+                        events_by_id[right_event_id].codes.add(exc.code)
+                        continue
+                if not proven:
+                    _mark_strong_overlap(events_by_id, left_event_id, right_event_id)
 
 
 def _apply_closure(events: list[_Event], by_event_id: dict[str, _Event]) -> None:

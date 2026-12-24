@@ -1,8 +1,8 @@
 # table2firefly：账单适配器技术设计
 
-本文并列保存两个已实现版本：0.2.0 的 `/2` 事件—资金项路径通过显式 `--v2` 进入，并已由本地合成自动化覆盖；0.1.0 的 `/1` 路径保留冻结契约和已记录的隔离导入实测。两者共用来源证据、批次和不可变证据边界，但领域模型、决定集、身份与导出范围各自版本化。`/2` 的字段契约见 [v2 决定契约](decisions-v2.md) 与 [结算与基金内部证明](settlement.md)，接口、文件与命令见 [实现约定](implementation.md)，实际验证范围见 [验收记录](verification.md)。`/2` 尚未在隔离官方 Data Importer/Core 完成外部导入回读，不能宣称“官方兼容已验证”。
+本文并列保存两条实现路径：0.2.1 的 `/2` 事件—资金项路径通过显式 `--v2` 进入，并已由本地合成自动化覆盖；0.1.0 的 `/1` 路径保留冻结契约和已记录的隔离导入实测。两者共用来源证据、批次和不可变证据边界，但领域模型、决定集、身份与导出范围各自版本化。`/2` 的字段契约见 [v2 决定契约](decisions-v2.md) 与 [结算与基金内部证明](settlement.md)，接口、文件与命令见 [实现约定](implementation.md)，实际验证范围见 [验收记录](verification.md)。`/2` 尚未在隔离官方 Data Importer/Core 完成外部导入回读，不能宣称“官方兼容已验证”。
 
-## 0.2.0 设计（`/2`，已实现并有本地合成验证）
+## 0.2 系列设计（`/2`）
 
 ### 0.2.1 版本边界与不变基础
 
@@ -15,8 +15,8 @@
 ### 0.2.2 领域结构与唯一归属
 
 - 一个决定集覆盖整批全部原始记录：每条证据记录恰好归属一个事件，无遗漏、双重归属或跨事件复用成员；事件可带 `refund_of, cancellation_of, settles, shares_total_with, depends_on, duplicate_of` 链接，`links_complete` 必须显式为 `true`，否则严格和部分模式都阻断。
-- 领域上每个事件可含 0~N 个资金项；当前 `/2` 要求无 `pending` 事件 `items` 非空，显式 `pending` 事件可无资金项。资金项的 `refs` 在事件内两两不交并恰好划分 `members`（显式 `pending` 项只要求非空唯一），每项恰有一个主引用。
-- 资金项种类为 `new, net, withdrawal, existing, write_off, no_movement, pending`；不同种类对应不同证明与输出，不能用一个资金项混合表达未经证明的多笔活动。
+- 领域上每个事件可含 0~N 个资金项；当前 `/2` 要求无事件级 `pending` 的事件 `items` 非空，仅带事件级 `pending` 且 `items: []` 时可省略 `item.refs` 分区。只要 `items` 非空，所有资金项（含项级 `pending`）的 `refs` 均须非空唯一、两两不交并恰好划分 `members`；`pending` 不要求主引用，`equivalent_set` 的锚由程序派生，其余项各有一个主引用。
+- 资金项种类为 `new, net, withdrawal, existing, write_off, no_movement, pending, equivalent_set, reconciliation_only`。同额消费不能仅凭放在同一事件中就消除疑点。`new.independence` 逐对核验来源独立性；`equivalent_set` 将同账户同日的银行扣款和独立平台订单作为一个证据单元比较金额多重集，仍逐订单输出，不分派银行行号。`reconciliation_only` 是用 `asset_reviewed` 核实的基金收益整体对账，只参与本地审计。
 - 程序核验唯一归属、全批覆盖、引用、链接图、项分区和结构闭合；是否同一经济活动及业务语义由用户与「衡」判断。规划还会按证据/交易粗指纹和可靠来源标识做保守强候选耦合（`strong_overlap_candidate`），只暂缓、不自动去重或宣布同笔。
 
 ### 0.2.3 有限金额证明与逐侧守恒
@@ -66,7 +66,7 @@
 - **历史状态**：`issued`（已签发、无合格回读）不可重导，须回读澄清；`active`（完整可信回读确证已落账且业务指纹一致）再次导出为硬错误 `history_item_active`，新修订改为 `existing` 只读；`absent`（完整可信回读确证未落账）可在保留原 `external_id` 下创建新修订补充导出，仍受锚/证据/历史重叠与时效约束；`frozen` 覆盖 unknown、conflict、soft_deleted、回读不完整/不可信/过期、旧历史未核验等，按原因阻断，其中 conflict/soft_deleted 为粘滞冻结，不能由后续回读解除。
 - **回读**：`t2f-readback/1` 增量记录实际核对结果，项状态也可是 `active, absent, conflict, soft_deleted, unknown`；回读按项单调推进，较旧观测不能覆盖或解冻较新状态，同一时刻冲突冻结，未来观测被拒绝；`active` 必须带与导出业务字段一致的 `observed`，缺失或不一致冻结为 `conflict`；`absent` 只在 `complete: true`、`trusted: true`、非空 `scope`、观察时间晚于最近签发且未过期时有效。查询范围与 `complete`/`trusted` 是人的声明，程序不能证明；回读未知/不完整时冻结，不得重导、标为已入账或排除。
 - **部分成功**：导入可能非原子，单行一组一分录不保证多行同时成功。回读确证 `active` 的项改为 `existing` 只读，不重导；确证 `absent` 的项才用原 `external_id` 创建新修订补充；`issued`/`frozen`/`unknown` 项继续冻结。共享同一资金项的多输出中，只有存在可重试兄弟时才把 `active` 输出从新计划剔除并记 `omitted_active`；无重试兄弟时仍为 `history_item_active` 硬错误。禁止换外部标识绕过判重、清空账本、删除历史或整批重放。
-- **历史预检**：严格与部分模式均检查同标识但业务指纹/锚/`item_id`/`part` 冲突（硬错误）、已 `active`（硬错误）、`issued`/`frozen`/待确认 absent 质量（回读冻结）、同锚未用 `t2f2` 或重复占用证据（硬错误），以及历史/来源证据粗指纹重叠但标识不同的强候选（`history_overlap_candidate` 保守暂缓）。证据指纹按资金项 `refs` 全部原始证据行计算，换源文件或改映射仍参与候选比对；零输出/核销事件也用 `evidence_only` 预检，防止借零输出或核销绕过既有签发/活跃历史。
+- **历史预检**：严格与部分模式均检查同标识但业务指纹/锚/`item_id`/`part` 冲突（硬错误）、已 `active`（硬错误）、`issued`/`frozen`/待确认 absent 质量（回读冻结）、同锚未用 `t2f2` 或重复占用证据（硬错误），以及有真实历史参与的不同标识粗指纹候选（`history_overlap_candidate` 保守暂缓）。本次计划内部的候选不触发历史冻结，未证明独立时仍整组暂缓。证据指纹按资金项 `refs` 全部原始证据行计算，换源文件或改映射仍参与候选比对；零输出/核销事件也用 `evidence_only` 预检，防止借零输出或核销绕过既有签发/活跃历史。
 - **只读模式**：`view`、`history-status`、`validate --v2 --dry-run` 不写报告、历史或导出；`existing` 只读核对，不导出、不更新已有交易；`history-readback` 只追加本地历史，不查询也不修改 Firefly 账本。只读模式不是独立历史状态或待核主因。
 
 ### 0.2.8 实现范围与验证状态

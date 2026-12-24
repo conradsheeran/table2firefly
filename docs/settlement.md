@@ -1,4 +1,6 @@
-# `/2` 信用消费还款结算与基金内部证明（0.2.0）
+# `/2` 信用消费还款结算与基金内部证明（0.2 系列）
+
+0.2.1 的 `equivalent_set` 及 `reconciliation_only` 不参与本页的信用清偿或 `fund_internal` 双腿证明。基金收益按资产整体对账并不等于发生了账户间划转，也不允许借此省略申赎或转入转出的另一侧。[决定契约](decisions-v2.md)说明新资金项的使用条件。
 
 本文说明 `/2` 新增的两个跨事件/证明补充约定：[`settlement.py`](../src/table2firefly/settlement.py) 在规划完成逐事件金额证明、账本核对与 Firefly 可表示性校验后运行，结果并入事件的普通待核原因与依赖闭包。`/1`、既有 `/2` 字段和决定格式不被重解释；本文只补充可选字段及其客观约束。
 
@@ -99,4 +101,4 @@
 
 - `settlement.validate_settlements(events, records_by_ref, *, ledger=None) -> dict[event_id, {"causes": [...], "codes": [...]}]` 是纯函数：输入为规划归一化事件视图（附带各 `item` 的 `outputs: [{"part", "transaction"}]`、existing 的 canonical `existing_proof`、可选 `settlement`/`fund_internal` 及原始证据行），`ledger` 为已校验 `/2` 快照用于现有分录的账户/币种角色核验；不读写文件、不联网。
 - 返回值只包含新增待核项，规划合并进事件 `causes/codes` 后再做强候选耦合、依赖闭包、历史回读与严格/部分选择；硬错误直接抛出退出码 5 的 `Problem`。
-- 模块不改变 `movement.resolve_event` 或 `ledger` 的既有独立契约；规划负责把扩展字段保留给 `settlement.py` 而不传给 `movement`/`ledger`/`history`。所有测试使用合成数据，见 [`tests/test_settlement.py`](../tests/test_settlement.py)。
+- 模块不改变 `movement.resolve_event` 或 `ledger` 的既有独立契约；规划负责把扩展字段保留给 `settlement.py` 而不传给 `movement`/`ledger`/`history`。所有测试使用合成数据，见仓库中的 `tests/test_settlement.py`。
